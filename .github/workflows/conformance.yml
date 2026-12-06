@@ -1,0 +1,23 @@
+name: conformance
+on: [push, pull_request]
+jobs:
+  conformance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: impl }
+      - uses: actions/checkout@v4
+        with:
+          repository: api-commons/line-spec
+          token: ${{ secrets.LINE_SPEC_TOKEN }}
+          path: line-spec
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/setup-go@v5
+        with: { go-version-file: impl/go.mod }
+      - name: build
+        working-directory: impl
+        run: go vet ./... && test -z "$(gofmt -l .)" && go build -o bin/line ./cmd/line
+      - name: conformance suite (core, modules, boundaries)
+        working-directory: line-spec
+        run: node conformance/run.mjs --cmd "../impl/bin/line {config}" --suite all
