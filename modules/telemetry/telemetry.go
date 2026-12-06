@@ -30,6 +30,9 @@ type config struct {
 	SampleRate *float64 `yaml:"sampleRate"`
 }
 
+// instanceID names this process for as long as it runs (service.instance.id).
+var instanceID = randHex(16)
+
 var traceparent = regexp.MustCompile(`^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$`)
 
 // Semantic-convention buckets for http.server.request.duration, in seconds.
@@ -218,7 +221,17 @@ func (r *record) attributes() []kv {
 }
 
 func (e *exporter) resource() kv {
-	attrs := []kv{str("service.name", e.service)}
+	attrs := []kv{str("service.name", e.service), str("service.instance.id", instanceID), str("line.mode", e.setup.Config.Mode)}
+	if e.setup.Config.Upstream != "" {
+		attrs = append(attrs, str("line.upstream", e.setup.Config.Upstream))
+	}
+	var mods []string
+	for _, m := range line.Order {
+		if _, ok := e.setup.Config.Modules[m]; ok {
+			mods = append(mods, m)
+		}
+	}
+	attrs = append(attrs, str("line.modules", strings.Join(mods, ",")))
 	if e.boundaryID != "" {
 		attrs = append(attrs, str("line.boundary.id", e.boundaryID), str("line.boundary.version", e.boundaryVersion))
 	}
