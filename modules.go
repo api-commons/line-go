@@ -73,7 +73,7 @@ func build(c *Config, mods map[string]yaml.Node, floor *Floor, done chan struct{
 	opts := &Options{}
 	setup := &Setup{Config: c, Options: opts, Boundary: floor, Done: done, Endpoints: map[string]http.Handler{}}
 	for _, name := range Order {
-		if _, ok := mods[name]; ok || (name == "rateLimit" && floor != nil && len(floor.Limits) > 0) {
+		if _, ok := mods[name]; ok || implied(name, mods, floor) {
 			setup.InForce = append(setup.InForce, name)
 		}
 	}
@@ -85,7 +85,7 @@ func build(c *Config, mods map[string]yaml.Node, floor *Floor, done chan struct{
 	var chain []Middleware
 	for _, name := range Order {
 		node, ok := mods[name]
-		if !ok && !(name == "rateLimit" && floor != nil && len(floor.Limits) > 0) {
+		if !ok && !implied(name, mods, floor) {
 			continue
 		}
 		mw, err := modules[name](setup, node)
@@ -111,6 +111,24 @@ func build(c *Config, mods map[string]yaml.Node, floor *Floor, done chan struct{
 		})
 	}
 	return h, opts, nil
+}
+
+// implied is whether a module the line did not declare runs anyway: rateLimit
+// does when a boundary sets limits, or when API keys may carry plan limits.
+func implied(name string, mods map[string]yaml.Node, floor *Floor) bool {
+	if name != "rateLimit" {
+		return false
+	}
+	if floor != nil && len(floor.Limits) > 0 {
+		return true
+	}
+	if auth, ok := mods["auth"]; ok {
+		var c struct {
+			APIKey any `yaml:"apiKey"`
+		}
+		return auth.Decode(&c) == nil && c.APIKey != nil
+	}
+	return false
 }
 
 // DecodeStrict decodes a module's configuration block, refusing unknown keys.
@@ -172,6 +190,7 @@ const (
 	consumerKey ctxKey = iota
 	operationKey
 	planKey
+	planLimitsKey
 )
 
 // WithOperation records the operation routes matched (an OpenAPI operationId).
@@ -203,6 +222,26 @@ func WithPlan(r *http.Request, plan string) *http.Request {
 func Plan(r *http.Request) string {
 	s, _ := r.Context().Value(planKey).(string)
 	return s
+}
+
+// PlanLimits are the limits a consumer's plan sets (MODULES.md#auth, plan
+// limits): a rate limit and a spend budget, each counted per consumer.
+type PlanLimits struct {
+	Plan   string
+	Rate   *Limit  // Name "plan", Key "consumer"
+	Budget *Budget // Key "consumer"
+	ID     string  // the plan and its settings: changed settings count afresh
+}
+
+// WithPlanLimits records the limits of the plan auth found for a request.
+func WithPlanLimits(r *http.Request, p *PlanLimits) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), planLimitsKey, p))
+}
+
+// PlanLimitsOf is the plan limits auth found for a request, or nil.
+func PlanLimitsOf(r *http.Request) *PlanLimits {
+	p, _ := r.Context().Value(planLimitsKey).(*PlanLimits)
+	return p
 }
 
 // Consumer is the identity auth established for a request, or "".

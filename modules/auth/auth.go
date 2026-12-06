@@ -16,8 +16,8 @@ import (
 )
 
 type apiKeyConfig struct {
-	In   string `yaml:"in"`
-	Name string `yaml:"name"`
+	In      string `yaml:"in"`
+	Name    string `yaml:"name"`
 	Keys    string `yaml:"keys"`
 	Key     string `yaml:"key"`     // the JWK an http(s) keys list must be signed with
 	Refresh string `yaml:"refresh"` // how often an http(s) keys list is re-fetched
@@ -41,10 +41,28 @@ type keyEntry struct {
 	Plan     string `yaml:"plan"`
 }
 
+// planDoc is a plan's limits as a keys document sets them.
+type planDoc struct {
+	RateLimit *struct {
+		Limit  int    `yaml:"limit"`
+		Window string `yaml:"window"`
+	} `yaml:"rateLimit"`
+	Budget *struct {
+		Limit  float64 `yaml:"limit"`
+		Window string  `yaml:"window"`
+	} `yaml:"budget"`
+}
+
+type keyList struct {
+	keys  []keyEntry
+	plans map[string]*line.PlanLimits
+}
+
 // verdict is one method's answer: the consumer it accepts, or why not.
 type verdict struct {
 	consumer          string
 	plan              string
+	limits            *line.PlanLimits
 	insufficientScope bool
 }
 
@@ -84,6 +102,9 @@ func init() {
 						if v.plan != "" {
 							r = line.WithPlan(r, v.plan)
 						}
+						if v.limits != nil {
+							r = line.WithPlanLimits(r, v.limits)
+						}
 						next.ServeHTTP(w, r)
 						return
 					}
@@ -103,7 +124,7 @@ func init() {
 
 // loadKeys reads and checks a keys document; one at an http(s) URL with a
 // pinned key must carry a valid detached signature.
-func loadKeys(c *apiKeyConfig) ([]keyEntry, error) {
+func loadKeys(c *apiKeyConfig, metered bool) (*keyList, error) {
 	raw, err := line.ReadSource(c.Keys)
 	if err != nil {
 		return nil, fmt.Errorf("keys: %w", err)
@@ -114,17 +135,46 @@ func loadKeys(c *apiKeyConfig) ([]keyEntry, error) {
 		}
 	}
 	var doc struct {
-		Keys []keyEntry `yaml:"keys"`
+		Plans map[string]yaml.Node `yaml:"plans"`
+		Keys  []keyEntry           `yaml:"keys"`
 	}
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
 		return nil, fmt.Errorf("keys: %w", err)
+	}
+	list := &keyList{keys: doc.Keys, plans: map[string]*line.PlanLimits{}}
+	for name, node := range doc.Plans {
+		var p planDoc
+		if err := line.DecodeStrict(node, &p); err != nil {
+			return nil, fmt.Errorf("keys: plans.%s: %w", name, err)
+		}
+		pl := &line.PlanLimits{Plan: name, ID: fmt.Sprintf("%s|%+v|%+v", name, p.RateLimit, p.Budget)}
+		if p.RateLimit != nil {
+			w, err := line.Duration(p.RateLimit.Window)
+			if err != nil || w == 0 || p.RateLimit.Limit < 1 {
+				return nil, fmt.Errorf("keys: plans.%s.rateLimit: a limit of at least 1 and a window like 60s", name)
+			}
+			pl.Rate = &line.Limit{Name: "plan", Limit: p.RateLimit.Limit, Window: w, Key: "consumer"}
+		}
+		if p.Budget != nil {
+			w, err := line.Duration(p.Budget.Window)
+			if err != nil || w == 0 || p.Budget.Limit <= 0 {
+				return nil, fmt.Errorf("keys: plans.%s.budget: a positive limit and a window like 24h", name)
+			}
+			if !metered {
+				return nil, fmt.Errorf("keys: plans.%s.budget: a plan budget is spent at the meter's prices, and this line declares no meter", name)
+			}
+			pl.Budget = &line.Budget{Name: "plan " + pl.ID, Limit: p.Budget.Limit, Window: w, Key: "consumer"}
+		}
+		if pl.Rate != nil || pl.Budget != nil {
+			list.plans[name] = pl
+		}
 	}
 	for i, k := range doc.Keys {
 		if k.Consumer == "" || (k.Key == "") == (k.SHA256 == "") {
 			return nil, fmt.Errorf("keys[%d]: needs a consumer and exactly one of key or sha256", i)
 		}
 	}
-	return doc.Keys, nil
+	return list, nil
 }
 
 func apiKeyMethod(s *line.Setup, c *apiKeyConfig) (func(*http.Request) verdict, error) {
@@ -140,12 +190,13 @@ func apiKeyMethod(s *line.Setup, c *apiKeyConfig) (func(*http.Request) verdict, 
 		}
 		every = d
 	}
-	first, err := loadKeys(c)
+	_, metered := s.Config.Modules["meter"]
+	first, err := loadKeys(c, metered)
 	if err != nil {
 		return nil, err
 	}
-	var list atomic.Pointer[[]keyEntry]
-	list.Store(&first)
+	var list atomic.Pointer[keyList]
+	list.Store(first)
 	if remote {
 		go func() {
 			t := time.NewTicker(every)
@@ -155,10 +206,10 @@ func apiKeyMethod(s *line.Setup, c *apiKeyConfig) (func(*http.Request) verdict, 
 				case <-s.Done:
 					return
 				case <-t.C:
-					if keys, err := loadKeys(c); err != nil {
+					if keys, err := loadKeys(c, metered); err != nil {
 						log.Printf("line: auth: keeping the last good consumer list: %v", err)
 					} else {
-						list.Store(&keys)
+						list.Store(keys)
 					}
 				}
 			}
@@ -173,10 +224,11 @@ func apiKeyMethod(s *line.Setup, c *apiKeyConfig) (func(*http.Request) verdict, 
 			return verdict{}
 		}
 		digest := line.SHA256Hex(presented)
-		for _, k := range *list.Load() {
+		l := list.Load()
+		for _, k := range l.keys {
 			if (k.Key != "" && subtle.ConstantTimeCompare([]byte(k.Key), []byte(presented)) == 1) ||
 				(k.SHA256 != "" && subtle.ConstantTimeCompare([]byte(strings.ToLower(k.SHA256)), []byte(digest)) == 1) {
-				return verdict{consumer: k.Consumer, plan: k.Plan}
+				return verdict{consumer: k.Consumer, plan: k.Plan, limits: l.plans[k.Plan]}
 			}
 		}
 		return verdict{}

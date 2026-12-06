@@ -327,6 +327,10 @@ func init() {
 		return func(next http.Handler) http.Handler {
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				who := line.Consumer(r)
+				budgets := budgets
+				if p := line.PlanLimitsOf(r); p != nil && p.Budget != nil {
+					budgets = append(budgets[:len(budgets):len(budgets)], *p.Budget)
+				}
 				budgetKey := func(b line.Budget) string {
 					if b.Key == "consumer" {
 						if who == "" {

@@ -99,13 +99,35 @@ func init() {
 			policies = append(policies, fmt.Sprintf(`"%s";q=%d;w=%d`, c.Name, c.Limit.Limit, int(c.Window.Seconds())))
 		}
 		policy := strings.Join(policies, ", ")
+		var planMu sync.Mutex
+		plans := map[string]*counter{} // plan limits, by plan and settings
+		planCounter := func(p *line.PlanLimits) *counter {
+			planMu.Lock()
+			defer planMu.Unlock()
+			c := plans[p.ID]
+			if c == nil {
+				c = &counter{Limit: *p.Rate, windows: map[string]*window{}}
+				plans[p.ID] = c
+			}
+			return c
+		}
 		return func(next http.Handler) http.Handler {
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				now := time.Now()
 				var states []string
 				var over *counter
 				retry := 0
-				for _, c := range counters {
+				all, pol := counters, policy
+				if p := line.PlanLimitsOf(r); p != nil && p.Rate != nil {
+					pc := planCounter(p)
+					all = append(counters[:len(counters):len(counters)], pc)
+					pol = strings.TrimPrefix(policy+fmt.Sprintf(`, "plan";q=%d;w=%d`, pc.Limit.Limit, int(pc.Window.Seconds())), ", ")
+				}
+				if len(all) == 0 {
+					next.ServeHTTP(w, r)
+					return
+				}
+				for _, c := range all {
 					count, t := c.hit(r, now)
 					states = append(states, fmt.Sprintf(`"%s";r=%d;t=%d`, c.Name, max(c.Limit.Limit-count, 0), t))
 					if count > c.Limit.Limit {
@@ -116,7 +138,7 @@ func init() {
 					}
 				}
 				h := w.Header()
-				h.Set("RateLimit-Policy", policy)
+				h.Set("RateLimit-Policy", pol)
 				h.Set("RateLimit", strings.Join(states, ", "))
 				if over != nil {
 					h.Set("Retry-After", strconv.Itoa(retry))
