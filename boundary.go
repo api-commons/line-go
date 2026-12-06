@@ -342,12 +342,12 @@ type Swap struct{ h atomic.Pointer[http.Handler] }
 func (s *Swap) ServeHTTP(w http.ResponseWriter, r *http.Request) { (*s.h.Load()).ServeHTTP(w, r) }
 func (s *Swap) set(h http.Handler)                               { s.h.Store(&h) }
 
-func buildChain(c *Config, chain []chainLink) (http.Handler, *Options, error) {
+func buildChain(c *Config, chain []chainLink, done chan struct{}) (http.Handler, *Options, error) {
 	mods, floor, err := effective(c, chain)
 	if err != nil {
 		return nil, nil, err
 	}
-	return build(c, mods, floor)
+	return build(c, mods, floor, done)
 }
 
 // Start builds a line's handler. With a boundary it fetches and verifies the
@@ -360,7 +360,8 @@ func Start(c *Config) (http.Handler, *Options, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	h, opts, err := buildChain(c, chain)
+	done := make(chan struct{})
+	h, opts, err := buildChain(c, chain, done)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -378,14 +379,18 @@ func Start(c *Config) (http.Handler, *Options, error) {
 				continue
 			}
 			var nh http.Handler
+			nextDone := make(chan struct{})
 			if err == nil {
-				nh, _, err = buildChain(c, next)
+				nh, _, err = buildChain(c, next, nextDone)
 			}
 			if err != nil {
+				close(nextDone)
 				log.Printf("line: boundary refresh failed, keeping version %s: %v", chain[0].doc.Version, err)
 				continue
 			}
 			s.set(nh)
+			close(done)
+			done = nextDone
 			chain, all = next, nextAll
 			if d, err := Duration(chain[0].doc.Refresh); err == nil && d > 0 {
 				refresh = d

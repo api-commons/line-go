@@ -75,7 +75,7 @@ func init() {
 			}
 			ex.boundaryID, ex.boundaryVersion = b.ID, b.Version
 		}
-		go ex.loop()
+		go ex.loop(s.Done)
 		return func(next http.Handler) http.Handler {
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				rec := &record{spanID: randHex(8), method: r.Method, path: r.URL.Path, host: r.Host, start: time.Now()}
@@ -151,14 +151,34 @@ func (e *exporter) add(r *record) {
 	e.mu.Unlock()
 }
 
-func (e *exporter) loop() {
-	for range time.Tick(time.Second) {
+func (e *exporter) loop(done <-chan struct{}) {
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		stopping := false
+		select {
+		case <-tick.C:
+		case <-done:
+			// Replaced by a refresh: requests still in flight on the old
+			// modules finish within the grace period, then the rest is flushed.
+			time.Sleep(2 * time.Second)
+			stopping = true
+		}
+		e.flush()
+		if stopping {
+			return
+		}
+	}
+}
+
+func (e *exporter) flush() {
+	{
 		e.mu.Lock()
 		batch := e.pending
 		e.pending = nil
 		e.mu.Unlock()
 		if len(batch) == 0 {
-			continue
+			return
 		}
 		// Dropped on failure: telemetry never holds up the line.
 		if slices.Contains(e.signals, "traces") {

@@ -29,6 +29,9 @@ type Setup struct {
 	Options *Options
 	// Boundary is the floor this line enforces, or nil (BOUNDARIES.md).
 	Boundary *Floor
+	// Done is closed when this build is replaced by a boundary refresh.
+	// Modules that run background work stop it then.
+	Done chan struct{}
 }
 
 // Factory builds a module from its configuration block. It returns an error
@@ -53,11 +56,13 @@ type Options struct {
 
 // Build validates nothing new; it runs each declared module's factory in
 // order and returns the full handler plus the options the server needs.
-func Build(c *Config) (http.Handler, *Options, error) { return build(c, c.Modules, nil) }
+func Build(c *Config) (http.Handler, *Options, error) {
+	return build(c, c.Modules, nil, make(chan struct{}))
+}
 
-func build(c *Config, mods map[string]yaml.Node, floor *Floor) (http.Handler, *Options, error) {
+func build(c *Config, mods map[string]yaml.Node, floor *Floor, done chan struct{}) (http.Handler, *Options, error) {
 	opts := &Options{}
-	setup := &Setup{Config: c, Options: opts, Boundary: floor}
+	setup := &Setup{Config: c, Options: opts, Boundary: floor, Done: done}
 	var chain []Middleware
 	for _, name := range Order {
 		node, ok := mods[name]
