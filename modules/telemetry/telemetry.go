@@ -178,8 +178,8 @@ func (e *exporter) post(path string, body any) {
 
 type kv = map[string]any
 
-func str(k, v string) kv { return kv{"key": k, "value": kv{"stringValue": v}} }
-func num(k string, v int) kv { return kv{"key": k, "value": kv{"intValue": strconv.Itoa(v)}} }
+func str(k, v string) kv       { return kv{"key": k, "value": kv{"stringValue": v}} }
+func num(k string, v int) kv   { return kv{"key": k, "value": kv{"intValue": strconv.Itoa(v)}} }
 func nanos(t time.Time) string { return strconv.FormatInt(t.UnixNano(), 10) }
 
 func (r *record) attributes() []kv {
@@ -215,7 +215,7 @@ func (e *exporter) logs(batch []*record) kv {
 	var records []kv
 	for _, r := range batch {
 		records = append(records, kv{"timeUnixNano": nanos(r.end), "severityNumber": 9, "severityText": "INFO",
-			"body": kv{"stringValue": fmt.Sprintf("%s %s %d", r.method, r.path, r.status)},
+			"body":       kv{"stringValue": fmt.Sprintf("%s %s %d", r.method, r.path, r.status)},
 			"attributes": r.attributes(), "traceId": r.traceID, "spanId": r.spanID})
 	}
 	return kv{"resourceLogs": []kv{{"resource": e.resource(), "scopeLogs": []kv{{"scope": scope, "logRecords": records}}}}}
