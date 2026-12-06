@@ -68,7 +68,13 @@ func init() {
 		if name == "" {
 			name = "line"
 		}
-		ex := &exporter{base: strings.TrimSuffix(c.OTLP, "/"), service: name, signals: c.Signals, client: &http.Client{Timeout: 3 * time.Second}}
+		ex := &exporter{bases: []string{strings.TrimSuffix(c.OTLP, "/")}, service: name, signals: c.Signals, client: &http.Client{Timeout: 3 * time.Second}}
+		if b := s.Boundary; b != nil {
+			for _, u := range b.ExtraOTLP {
+				ex.bases = append(ex.bases, strings.TrimSuffix(u, "/"))
+			}
+			ex.boundaryID, ex.boundaryVersion = b.ID, b.Version
+		}
 		go ex.loop()
 		return func(next http.Handler) http.Handler {
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -130,11 +136,13 @@ func randHex(n int) string {
 /* ------------------------------------------------------------- exporting */
 
 type exporter struct {
-	base, service string
-	signals       []string
-	client        *http.Client
-	mu            sync.Mutex
-	pending       []*record
+	bases                       []string
+	service                     string
+	boundaryID, boundaryVersion string
+	signals                     []string
+	client                      *http.Client
+	mu                          sync.Mutex
+	pending                     []*record
 }
 
 func (e *exporter) add(r *record) {
@@ -170,9 +178,11 @@ func (e *exporter) post(path string, body any) {
 	if err != nil {
 		return
 	}
-	resp, err := e.client.Post(e.base+path, "application/json", bytes.NewReader(raw))
-	if err == nil {
-		resp.Body.Close()
+	for _, base := range e.bases {
+		resp, err := e.client.Post(base+path, "application/json", bytes.NewReader(raw))
+		if err == nil {
+			resp.Body.Close()
+		}
 	}
 }
 
@@ -187,7 +197,11 @@ func (r *record) attributes() []kv {
 }
 
 func (e *exporter) resource() kv {
-	return kv{"attributes": []kv{str("service.name", e.service)}}
+	attrs := []kv{str("service.name", e.service)}
+	if e.boundaryID != "" {
+		attrs = append(attrs, str("line.boundary.id", e.boundaryID), str("line.boundary.version", e.boundaryVersion))
+	}
+	return kv{"attributes": attrs}
 }
 
 var scope = kv{"name": "line-go", "version": line.SpecVersion}

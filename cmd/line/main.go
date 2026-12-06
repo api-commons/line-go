@@ -43,7 +43,7 @@ func main() {
 	if err != nil {
 		refuse(err)
 	}
-	handler, opts, err := line.Build(c)
+	handler, opts, err := line.Start(c)
 	if err != nil {
 		refuse(err)
 	}

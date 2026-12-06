@@ -1,5 +1,8 @@
 // Package ratelimit counts requests in fixed windows and sends the IETF
 // RateLimit headers. Importing it registers the module.
+//
+// A line's own limit is named "default"; limits from its boundary chain
+// ("boundary", "boundary-2", ...) count alongside it, and any one can refuse.
 package ratelimit
 
 import (
@@ -7,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,56 +29,93 @@ type window struct {
 	count int
 }
 
+type counter struct {
+	line.Limit
+	mu      sync.Mutex
+	windows map[string]*window
+}
+
+func (c *counter) key(r *http.Request) string {
+	switch c.Key {
+	case "ip":
+		return "ip:" + line.ClientIP(r)
+	case "consumer":
+		if id := line.Consumer(r); id != "" {
+			return "consumer:" + id
+		}
+		return "ip:" + line.ClientIP(r)
+	}
+	return "global"
+}
+
+// hit counts one request and returns what is left and the seconds until reset.
+func (c *counter) hit(r *http.Request, now time.Time) (count, t int) {
+	k := c.key(r)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	win := c.windows[k]
+	if win == nil || now.Sub(win.start) >= c.Window {
+		win = &window{start: now}
+		c.windows[k] = win
+	}
+	win.count++
+	return win.count, int(math.Ceil(win.start.Add(c.Window).Sub(now).Seconds()))
+}
+
 func init() {
 	line.Register("rateLimit", func(s *line.Setup, node yaml.Node) (line.Middleware, error) {
-		c := config{Key: "ip"}
-		if err := line.DecodeStrict(node, &c); err != nil {
-			return nil, err
+		var counters []*counter
+		if node.Kind != 0 {
+			c := config{Key: "ip"}
+			if err := line.DecodeStrict(node, &c); err != nil {
+				return nil, err
+			}
+			if c.Limit < 1 {
+				return nil, fmt.Errorf("limit: must be at least 1")
+			}
+			length, err := line.Duration(c.Window)
+			if err != nil || length == 0 {
+				return nil, fmt.Errorf("window: required duration")
+			}
+			counters = append(counters, &counter{Limit: line.Limit{Name: "default", Limit: c.Limit, Window: length, Key: c.Key}})
 		}
-		if c.Limit < 1 {
-			return nil, fmt.Errorf("limit: must be at least 1")
+		if s.Boundary != nil {
+			for _, l := range s.Boundary.Limits {
+				counters = append(counters, &counter{Limit: l})
+			}
 		}
-		length, err := line.Duration(c.Window)
-		if err != nil || length == 0 {
-			return nil, fmt.Errorf("window: required duration")
+		var policies []string
+		for _, c := range counters {
+			if c.Key != "ip" && c.Key != "consumer" && c.Key != "global" {
+				return nil, fmt.Errorf("key: %q must be ip, consumer or global", c.Key)
+			}
+			c.windows = map[string]*window{}
+			policies = append(policies, fmt.Sprintf(`"%s";q=%d;w=%d`, c.Name, c.Limit.Limit, int(c.Window.Seconds())))
 		}
-		if c.Key != "ip" && c.Key != "consumer" && c.Key != "global" {
-			return nil, fmt.Errorf("key: %q must be ip, consumer or global", c.Key)
-		}
-		var mu sync.Mutex
-		windows := map[string]*window{}
-		policy := fmt.Sprintf(`"default";q=%d;w=%d`, c.Limit, int(length.Seconds()))
+		policy := strings.Join(policies, ", ")
 		return func(next http.Handler) http.Handler {
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				key := "global"
-				switch c.Key {
-				case "ip":
-					key = "ip:" + line.ClientIP(r)
-				case "consumer":
-					if id := line.Consumer(r); id != "" {
-						key = "consumer:" + id
-					} else {
-						key = "ip:" + line.ClientIP(r)
+				now := time.Now()
+				var states []string
+				var over *counter
+				retry := 0
+				for _, c := range counters {
+					count, t := c.hit(r, now)
+					states = append(states, fmt.Sprintf(`"%s";r=%d;t=%d`, c.Name, max(c.Limit.Limit-count, 0), t))
+					if count > c.Limit.Limit {
+						if over == nil {
+							over = c
+						}
+						retry = max(retry, t)
 					}
 				}
-				now := time.Now()
-				mu.Lock()
-				win := windows[key]
-				if win == nil || now.Sub(win.start) >= length {
-					win = &window{start: now}
-					windows[key] = win
-				}
-				win.count++
-				count, reset := win.count, win.start.Add(length).Sub(now)
-				mu.Unlock()
-				t := int(math.Ceil(reset.Seconds()))
-				remaining := max(c.Limit-count, 0)
 				h := w.Header()
 				h.Set("RateLimit-Policy", policy)
-				h.Set("RateLimit", fmt.Sprintf(`"default";r=%d;t=%d`, remaining, t))
-				if count > c.Limit {
-					h.Set("Retry-After", strconv.Itoa(t))
-					line.Problem(w, http.StatusTooManyRequests, "Too Many Requests", fmt.Sprintf("limit of %d per %s reached", c.Limit, c.Window))
+				h.Set("RateLimit", strings.Join(states, ", "))
+				if over != nil {
+					h.Set("Retry-After", strconv.Itoa(retry))
+					line.Problem(w, http.StatusTooManyRequests, "Too Many Requests",
+						fmt.Sprintf("%s limit of %d per %s reached", over.Name, over.Limit.Limit, over.Window))
 					return
 				}
 				next.ServeHTTP(w, r)

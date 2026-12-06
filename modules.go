@@ -27,6 +27,8 @@ type Middleware func(http.Handler) http.Handler
 type Setup struct {
 	Config  *Config
 	Options *Options
+	// Boundary is the floor this line enforces, or nil (BOUNDARIES.md).
+	Boundary *Floor
 }
 
 // Factory builds a module from its configuration block. It returns an error
@@ -51,13 +53,15 @@ type Options struct {
 
 // Build validates nothing new; it runs each declared module's factory in
 // order and returns the full handler plus the options the server needs.
-func Build(c *Config) (http.Handler, *Options, error) {
+func Build(c *Config) (http.Handler, *Options, error) { return build(c, c.Modules, nil) }
+
+func build(c *Config, mods map[string]yaml.Node, floor *Floor) (http.Handler, *Options, error) {
 	opts := &Options{}
-	setup := &Setup{Config: c, Options: opts}
+	setup := &Setup{Config: c, Options: opts, Boundary: floor}
 	var chain []Middleware
 	for _, name := range Order {
-		node, ok := c.Modules[name]
-		if !ok {
+		node, ok := mods[name]
+		if !ok && !(name == "rateLimit" && floor != nil && len(floor.Limits) > 0) {
 			continue
 		}
 		mw, err := modules[name](setup, node)

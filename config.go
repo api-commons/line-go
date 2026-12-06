@@ -26,7 +26,7 @@ type Config struct {
 	Mode     string               `yaml:"mode"`
 	Listen   string               `yaml:"listen"`
 	Upstream string               `yaml:"upstream"`
-	Boundary string               `yaml:"boundary"`
+	Boundary *BoundaryRef         `yaml:"boundary"`
 	Modules  map[string]yaml.Node `yaml:"modules"`
 }
 
@@ -77,8 +77,8 @@ func (c *Config) Validate() error {
 			errs = append(errs, "modules.routes: reverse mode only")
 		}
 	}
-	if c.Boundary != "" {
-		errs = append(errs, "boundary: boundaries are not implemented in this build")
+	if c.Boundary != nil && c.Boundary.URL == "" {
+		errs = append(errs, "boundary.url: required")
 	}
 	var missing []string
 	for name := range c.Modules {
