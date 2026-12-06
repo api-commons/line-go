@@ -17,7 +17,7 @@ jobs:
         with: { go-version-file: impl/go.mod }
       - name: build
         working-directory: impl
-        run: go vet ./... && test -z "$(gofmt -l .)" && go build -o bin/line ./cmd/line
+        run: go vet ./... && test -z "$(gofmt -l .)" && go test -race ./... && go build -o bin/line ./cmd/line
       - name: conformance suite (core, modules, boundaries)
         working-directory: line-spec
         run: node conformance/run.mjs --cmd "../impl/bin/line {config}" --suite all
