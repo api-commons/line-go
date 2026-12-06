@@ -28,7 +28,7 @@ type config struct {
 
 type operation struct {
 	segments []string
-	methods  map[string]bool
+	methods  map[string]string // lowercase method -> operationId ("" when none)
 }
 
 var httpMethods = map[string]bool{"get": true, "put": true, "post": true, "delete": true, "options": true, "head": true, "patch": true, "trace": true, "query": true}
@@ -80,7 +80,10 @@ func init() {
 				for _, op := range ops {
 					if matches(op.segments, segs) {
 						found = true
-						if op.methods[strings.ToLower(r.Method)] {
+						if id, ok := op.methods[strings.ToLower(r.Method)]; ok {
+							if id != "" {
+								r = line.WithOperation(r, id)
+							}
 							next.ServeHTTP(w, r)
 							return
 						}
@@ -112,10 +115,14 @@ func loadOpenAPI(uri string) ([]operation, error) {
 	}
 	var ops []operation
 	for path, item := range doc.Paths {
-		op := operation{segments: split(path), methods: map[string]bool{}}
-		for m := range item {
+		op := operation{segments: split(path), methods: map[string]string{}}
+		for m, v := range item {
 			if httpMethods[strings.ToLower(m)] {
-				op.methods[strings.ToLower(m)] = true
+				id := ""
+				if o, ok := v.(map[string]any); ok {
+					id, _ = o["operationId"].(string)
+				}
+				op.methods[strings.ToLower(m)] = id
 			}
 		}
 		ops = append(ops, op)

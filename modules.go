@@ -17,7 +17,7 @@ import (
 )
 
 // Order is the order modules apply in, outermost first (MODULES.md).
-var Order = []string{"telemetry", "cors", "auth", "rateLimit", "routes", "timeouts"}
+var Order = []string{"telemetry", "cors", "auth", "rateLimit", "routes", "meter", "timeouts"}
 
 // Middleware wraps a handler with one capability.
 type Middleware func(http.Handler) http.Handler
@@ -32,6 +32,9 @@ type Setup struct {
 	// Done is closed when this build is replaced by a boundary refresh.
 	// Modules that run background work stop it then.
 	Done chan struct{}
+	// Endpoints are paths the line answers itself, for GET from loopback
+	// clients only (e.g. meter's usage). Anything else is proxied as usual.
+	Endpoints map[string]http.Handler
 }
 
 // Factory builds a module from its configuration block. It returns an error
@@ -62,7 +65,7 @@ func Build(c *Config) (http.Handler, *Options, error) {
 
 func build(c *Config, mods map[string]yaml.Node, floor *Floor, done chan struct{}) (http.Handler, *Options, error) {
 	opts := &Options{}
-	setup := &Setup{Config: c, Options: opts, Boundary: floor, Done: done}
+	setup := &Setup{Config: c, Options: opts, Boundary: floor, Done: done, Endpoints: map[string]http.Handler{}}
 	var chain []Middleware
 	for _, name := range Order {
 		node, ok := mods[name]
@@ -80,6 +83,16 @@ func build(c *Config, mods map[string]yaml.Node, floor *Floor, done chan struct{
 	h := Handler(c, opts)
 	for i := len(chain) - 1; i >= 0; i-- {
 		h = chain[i](h)
+	}
+	if len(setup.Endpoints) > 0 {
+		proxied := h
+		h = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if e, ok := setup.Endpoints[r.URL.Path]; ok && r.Method == http.MethodGet && !r.URL.IsAbs() && isLoopback(ClientIP(r)) {
+				e.ServeHTTP(w, r)
+				return
+			}
+			proxied.ServeHTTP(w, r)
+		})
 	}
 	return h, opts, nil
 }
@@ -139,7 +152,25 @@ func SHA256Hex(s string) string {
 
 type ctxKey int
 
-const consumerKey ctxKey = 0
+const (
+	consumerKey ctxKey = iota
+	operationKey
+)
+
+// WithOperation records the operation routes matched (an OpenAPI operationId).
+func WithOperation(r *http.Request, op string) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), operationKey, op))
+}
+
+// Operation is the operation routes matched for a request, or "".
+func Operation(r *http.Request) string {
+	s, _ := r.Context().Value(operationKey).(string)
+	return s
+}
+
+func isLoopback(ip string) bool {
+	return ip == "::1" || strings.HasPrefix(ip, "127.")
+}
 
 // WithConsumer records the identity auth established for a request.
 func WithConsumer(r *http.Request, consumer string) *http.Request {

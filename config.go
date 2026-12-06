@@ -5,7 +5,6 @@ package line
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -30,6 +29,8 @@ type Config struct {
 	Modules  map[string]yaml.Node `yaml:"modules"`
 }
 
+var unknownField = regexp.MustCompile(`field (\S+) not found in type line\.Config`)
+
 var listenPattern = regexp.MustCompile(`^([^:]*):([0-9]{1,5})$`)
 
 // Load reads a YAML (or JSON) configuration and refuses anything it cannot
@@ -44,41 +45,48 @@ func Load(path string) (*Config, error) {
 	dec.KnownFields(true)
 	var c Config
 	if err := dec.Decode(&c); err != nil {
-		return nil, fmt.Errorf("config: %w", err)
+		if m := unknownField.FindStringSubmatch(err.Error()); m != nil {
+			return nil, Issues{{Path: m[1], Message: m[1] + " is not a Line setting"}}
+		}
+		return nil, Issues{{Path: "", Message: err.Error()}}
 	}
-	return &c, c.Validate()
+	if err := c.Validate(); err != nil {
+		return &c, err
+	}
+	return &c, nil
 }
 
 // Validate applies the rules of line.schema.json that the decoder cannot.
 func (c *Config) Validate() error {
-	var errs []string
+	var errs Issues
+	add := func(path, msg string) { errs = append(errs, Issue{Path: path, Message: msg}) }
 	if c.Line != SpecVersion {
-		errs = append(errs, fmt.Sprintf("line: %q is not a supported version (this build speaks %s)", c.Line, SpecVersion))
+		add("line", fmt.Sprintf("%q is not a supported version (this build speaks %s)", c.Line, SpecVersion))
 	}
 	switch c.Mode {
 	case "reverse":
 		if c.Upstream == "" {
-			errs = append(errs, "upstream: required in reverse mode")
+			add("upstream", "required in reverse mode")
 		} else if u, err := url.Parse(c.Upstream); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			errs = append(errs, fmt.Sprintf("upstream: %q is not an http(s) URL", c.Upstream))
+			add("upstream", fmt.Sprintf("%q is not an http(s) URL", c.Upstream))
 		}
 	case "forward":
 		if c.Upstream != "" {
-			errs = append(errs, "upstream: not allowed in forward mode")
+			add("upstream", "not allowed in forward mode")
 		}
 	default:
-		errs = append(errs, fmt.Sprintf("mode: %q must be reverse or forward", c.Mode))
+		add("mode", fmt.Sprintf("%q must be reverse or forward", c.Mode))
 	}
 	if !listenPattern.MatchString(c.Listen) {
-		errs = append(errs, fmt.Sprintf("listen: %q must be host:port", c.Listen))
+		add("listen", fmt.Sprintf("%q must be host:port", c.Listen))
 	}
 	if c.Mode == "forward" {
 		if _, ok := c.Modules["routes"]; ok {
-			errs = append(errs, "modules.routes: reverse mode only")
+			add("modules.routes", "reverse mode only")
 		}
 	}
 	if c.Boundary != nil && c.Boundary.URL == "" {
-		errs = append(errs, "boundary.url: required")
+		add("boundary.url", "required")
 	}
 	var missing []string
 	for name := range c.Modules {
@@ -88,10 +96,10 @@ func (c *Config) Validate() error {
 	}
 	sort.Strings(missing)
 	if len(missing) > 0 {
-		errs = append(errs, "modules: not provided by this build: "+strings.Join(missing, ", "))
+		add("modules", "not provided by this build: "+strings.Join(missing, ", "))
 	}
 	if len(errs) > 0 {
-		return errors.New(strings.Join(errs, "; "))
+		return errs
 	}
 	return nil
 }
