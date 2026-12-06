@@ -33,15 +33,115 @@ type price struct {
 }
 
 type config struct {
-	Currency string  `yaml:"currency"`
-	Expose   string  `yaml:"expose"`
-	Prices   []price `yaml:"prices"`
+	Currency string         `yaml:"currency"`
+	Expose   string         `yaml:"expose"`
+	Prices   []price        `yaml:"prices"`
+	Plans    *planRef       `yaml:"plans"`
+	Budget   map[string]any `yaml:"budget"`
+}
+
+type planRef struct {
+	URL  string `yaml:"url"`
+	Plan string `yaml:"plan"`
+}
+
+// A plan's per-unit prices, read from an API Commons Plans document.
+type plan struct {
+	slug                   string
+	input, output, perCall float64
+}
+
+func slugOf(s string) string {
+	return strings.Trim(nonWord.ReplaceAllString(strings.ToLower(s), "-"), "-")
+}
+
+var nonWord = regexp.MustCompile(`[^a-z0-9]+`)
+
+func loadPlans(ref *planRef) ([]plan, string, error) {
+	raw, err := line.ReadSource(ref.URL)
+	if err != nil {
+		return nil, "", err
+	}
+	var doc struct {
+		Modified any `yaml:"modified"`
+		Plans    []struct {
+			ID      string `yaml:"id"`
+			Name    string `yaml:"name"`
+			Entries []struct {
+				Name   string `yaml:"name"`
+				Type   string `yaml:"type"`
+				Metric string `yaml:"metric"`
+				Unit   any    `yaml:"unit"`
+				Price  any    `yaml:"price"`
+			} `yaml:"entries"`
+		} `yaml:"plans"`
+	}
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return nil, "", err
+	}
+	if len(doc.Plans) == 0 {
+		return nil, "", fmt.Errorf("no plans")
+	}
+	num := func(v any, dflt float64) float64 {
+		var x float64
+		if _, err := fmt.Sscan(fmt.Sprint(v), &x); err != nil || v == nil {
+			return dflt
+		}
+		return x
+	}
+	var out []plan
+	for _, p := range doc.Plans {
+		if ref.Plan != "" && p.ID != ref.Plan && p.Name != ref.Plan {
+			continue
+		}
+		pl := plan{slug: slugOf(p.Name)}
+		for _, e := range p.Entries {
+			if e.Type != "" && e.Type != "metered" {
+				continue
+			}
+			per := num(e.Price, 0) / num(e.Unit, 1)
+			switch m := strings.ToLower(e.Metric); {
+			case m == "tokens" && e.Name == "input":
+				pl.input = per
+			case m == "tokens" && e.Name == "output":
+				pl.output = per
+			case m == "requests" || m == "calls":
+				pl.perCall = per
+			}
+		}
+		out = append(out, pl)
+	}
+	if len(out) == 0 {
+		return nil, "", fmt.Errorf("no plan %q", ref.Plan)
+	}
+	mod := ""
+	if doc.Modified != nil {
+		mod = fmt.Sprint(doc.Modified)
+	}
+	return out, mod, nil
+}
+
+// planFor finds the plan to price a call: the fixed plan, or the longest
+// plan name that begins the model's.
+func planFor(plans []plan, fixed bool, model string) *plan {
+	if fixed {
+		return &plans[0]
+	}
+	m := slugOf(model)
+	var best *plan
+	for i, p := range plans {
+		if p.slug != "" && (m == p.slug || strings.HasPrefix(m, p.slug+"-")) && (best == nil || len(p.slug) > len(best.slug)) {
+			best = &plans[i]
+		}
+	}
+	return best
 }
 
 // Counts are the totals for one operation and consumer, or for the line.
 type Counts struct {
 	Operation    string  `json:"operation,omitempty"`
 	Consumer     string  `json:"consumer,omitempty"`
+	Model        string  `json:"model,omitempty"`
 	Calls        int64   `json:"calls"`
 	Errors       int64   `json:"errors"`
 	BytesIn      int64   `json:"bytesIn"`
@@ -93,6 +193,36 @@ func init() {
 		if c.Expose != "" && !strings.HasPrefix(c.Expose, "/") {
 			return nil, fmt.Errorf("expose: must be a path starting with /")
 		}
+		var plans []plan
+		var pricing map[string]string
+		if c.Plans != nil {
+			var mod string
+			var err error
+			if plans, mod, err = loadPlans(c.Plans); err != nil {
+				return nil, fmt.Errorf("plans: %s: %w", c.Plans.URL, err)
+			}
+			pricing = map[string]string{"source": c.Plans.URL, "modified": mod}
+		}
+		var budgets []line.Budget
+		if c.Budget != nil {
+			var node yaml.Node
+			if err := node.Encode(c.Budget); err != nil {
+				return nil, err
+			}
+			b, err := line.ParseBudget("default", node)
+			if err != nil {
+				return nil, err
+			}
+			budgets = append(budgets, b)
+		}
+		if s.Boundary != nil {
+			budgets = append(budgets, s.Boundary.Budgets...)
+		}
+		type spend struct {
+			start time.Time
+			cost  float64
+		}
+		spent := map[string]*spend{} // budget name + key -> spend in its current window
 		direction := "produced"
 		if s.Config.Mode == "forward" {
 			direction = "consumed"
@@ -103,7 +233,7 @@ func init() {
 		}
 		since := time.Now().UTC().Format(time.RFC3339)
 		var mu sync.Mutex
-		usage := map[[2]string]*Counts{}
+		usage := map[[3]string]*Counts{}
 
 		if c.Expose != "" {
 			s.Endpoints[c.Expose] = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -128,15 +258,88 @@ func init() {
 					return ops[i].Operation+ops[i].Consumer < ops[j].Operation+ops[j].Consumer
 				})
 				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(map[string]any{
+				doc := map[string]any{
 					"line": name, "direction": direction, "currency": c.Currency, "since": since,
 					"totals": total, "operations": ops,
-				})
+				}
+				if pricing != nil {
+					doc["pricing"] = pricing
+				}
+				json.NewEncoder(w).Encode(doc)
 			})
 		}
 
+		start := time.Now()
+		s.Metrics = append(s.Metrics, func() []map[string]any {
+			type kv = map[string]any
+			str := func(k, v string) kv { return kv{"key": k, "value": kv{"stringValue": v}} }
+			now := fmt.Sprint(time.Now().UnixNano())
+			t0 := fmt.Sprint(start.UnixNano())
+			series := map[string][]kv{}
+			point := func(name string, u *Counts, extra []kv, v any) {
+				attrs := []kv{str("line.meter.operation", u.Operation), str("line.meter.consumer", u.Consumer),
+					str("line.meter.direction", direction), str("line.meter.currency", c.Currency)}
+				if u.Model != "" {
+					attrs = append(attrs, str("line.meter.model", u.Model))
+				}
+				p := kv{"attributes": append(attrs, extra...), "startTimeUnixNano": t0, "timeUnixNano": now}
+				if f, ok := v.(float64); ok {
+					p["asDouble"] = round(f)
+				} else {
+					p["asInt"] = fmt.Sprint(v)
+				}
+				series[name] = append(series[name], p)
+			}
+			mu.Lock()
+			for _, u := range usage {
+				point("line.meter.calls", u, nil, u.Calls)
+				point("line.meter.errors", u, nil, u.Errors)
+				point("line.meter.bytes", u, []kv{str("line.meter.flow", "in")}, u.BytesIn)
+				point("line.meter.bytes", u, []kv{str("line.meter.flow", "out")}, u.BytesOut)
+				point("line.meter.tokens", u, []kv{str("line.meter.flow", "input")}, u.InputTokens)
+				point("line.meter.tokens", u, []kv{str("line.meter.flow", "output")}, u.OutputTokens)
+				point("line.meter.cost", u, nil, u.Cost)
+			}
+			mu.Unlock()
+			units := map[string]string{"line.meter.calls": "{call}", "line.meter.errors": "{call}", "line.meter.bytes": "By", "line.meter.tokens": "{token}", "line.meter.cost": c.Currency}
+			var out []map[string]any
+			for _, name := range []string{"line.meter.calls", "line.meter.errors", "line.meter.bytes", "line.meter.tokens", "line.meter.cost"} {
+				if pts := series[name]; len(pts) > 0 {
+					out = append(out, kv{"name": name, "unit": units[name], "sum": kv{"aggregationTemporality": 2, "isMonotonic": true, "dataPoints": pts}})
+				}
+			}
+			return out
+		})
+
 		return func(next http.Handler) http.Handler {
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				who := line.Consumer(r)
+				budgetKey := func(b line.Budget) string {
+					if b.Key == "consumer" {
+						if who == "" {
+							return b.Name + "|ip:" + line.ClientIP(r)
+						}
+						return b.Name + "|" + who
+					}
+					return b.Name
+				}
+				if len(budgets) > 0 {
+					now := time.Now()
+					mu.Lock()
+					retry := 0
+					for _, b := range budgets {
+						sp := spent[budgetKey(b)]
+						if sp != nil && now.Sub(sp.start) < b.Window && sp.cost >= b.Limit-1e-9 {
+							retry = max(retry, int(math.Ceil(sp.start.Add(b.Window).Sub(now).Seconds())))
+						}
+					}
+					mu.Unlock()
+					if retry > 0 {
+						w.Header().Set("Retry-After", fmt.Sprint(retry))
+						line.Problem(w, http.StatusTooManyRequests, "Budget Exhausted", "the spend budget for this window is used up")
+						return
+					}
+				}
 				in := &countingReader{r: r.Body}
 				if r.Body != nil && r.Body != http.NoBody {
 					r.Body = in
@@ -160,31 +363,49 @@ func init() {
 						op = r.Method + " /" + seg
 					}
 				}
-				consumer := line.Consumer(r)
+				consumer := who
 				if consumer == "" {
 					consumer = "anonymous"
 				}
 				n := &Counts{Calls: 1, BytesIn: in.n, BytesOut: rec.n}
-				n.InputTokens, n.OutputTokens = rec.tokens()
+				var model string
+				n.InputTokens, n.OutputTokens, model = rec.tokens()
 				if rec.status >= 400 {
 					n.Errors = 1
 				} else {
+					priced := false
 					for _, p := range c.Prices {
 						if (p.Operation == "" || p.Operation == op) && (p.Host == "" || strings.EqualFold(p.Host, host)) && (p.Method == "" || strings.EqualFold(p.Method, r.Method)) {
 							n.Cost = f(p.Call) + f(p.Megabyte)*float64(n.BytesIn+n.BytesOut)/1e6 +
 								f(p.InputTokens)*float64(n.InputTokens)/1e6 + f(p.OutputTokens)*float64(n.OutputTokens)/1e6
+							priced = true
 							break
 						}
 					}
+					if !priced && plans != nil {
+						if p := planFor(plans, c.Plans.Plan != "", model); p != nil {
+							n.Cost = p.perCall + p.input*float64(n.InputTokens) + p.output*float64(n.OutputTokens)
+						}
+					}
 				}
-				key := [2]string{op, consumer}
+				key := [3]string{op, consumer, model}
+				now := time.Now()
 				mu.Lock()
 				u := usage[key]
 				if u == nil {
-					u = &Counts{Operation: op, Consumer: consumer}
+					u = &Counts{Operation: op, Consumer: consumer, Model: model}
 					usage[key] = u
 				}
 				u.add(n)
+				for _, b := range budgets {
+					k := budgetKey(b)
+					sp := spent[k]
+					if sp == nil || now.Sub(sp.start) >= b.Window {
+						sp = &spend{start: now}
+						spent[k] = sp
+					}
+					sp.cost += n.Cost
+				}
 				mu.Unlock()
 			})
 		}, nil
@@ -215,8 +436,11 @@ type recorder struct {
 	body      bytes.Buffer
 	line      []byte
 	lastUsage []byte
+	model     string // from any stream event naming one
 	started   bool
 }
+
+var modelField = regexp.MustCompile(`"model"\s*:\s*"([^"]+)"`)
 
 func (r *recorder) WriteHeader(code int) {
 	if !r.started {
@@ -255,6 +479,11 @@ func (r *recorder) Write(p []byte) (int, error) {
 			}
 			l := bytes.TrimSpace(r.line[:i])
 			r.line = r.line[i+1:]
+			if r.model == "" && bytes.HasPrefix(l, []byte("data:")) {
+				if m := modelField.FindSubmatch(l); m != nil {
+					r.model = string(m[1])
+				}
+			}
 			if bytes.HasPrefix(l, []byte("data:")) && bytes.Contains(l, []byte(`"usage"`)) {
 				r.lastUsage = append([]byte(nil), bytes.TrimSpace(l[5:])...)
 			}
@@ -280,7 +509,7 @@ func (r *recorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 
 // tokens reads usage as OpenAI (prompt_tokens, completion_tokens) or
 // Anthropic (input_tokens, output_tokens) report it.
-func (r *recorder) tokens() (int64, int64) {
+func (r *recorder) tokens() (int64, int64, string) {
 	var raw []byte
 	switch r.kind {
 	case "json":
@@ -289,9 +518,10 @@ func (r *recorder) tokens() (int64, int64) {
 		raw = r.lastUsage
 	}
 	if len(raw) == 0 {
-		return 0, 0
+		return 0, 0, r.model
 	}
 	var doc struct {
+		Model string `json:"model"`
 		Usage struct {
 			Prompt     int64 `json:"prompt_tokens"`
 			Completion int64 `json:"completion_tokens"`
@@ -300,8 +530,11 @@ func (r *recorder) tokens() (int64, int64) {
 		} `json:"usage"`
 	}
 	if json.Unmarshal(raw, &doc) != nil {
-		return 0, 0
+		return 0, 0, r.model
+	}
+	if doc.Model == "" {
+		doc.Model = r.model
 	}
 	u := doc.Usage
-	return u.Prompt + u.Input, u.Completion + u.Output
+	return u.Prompt + u.Input, u.Completion + u.Output, doc.Model
 }

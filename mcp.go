@@ -16,7 +16,7 @@ var examples = map[string]string{
 	"auth":      "auth:\n  apiKey:\n    in: header\n    name: x-api-key\n    keys: file:./keys.json   # {\"keys\": [{\"consumer\": \"acme\", \"key\": \"...\"}]}\n",
 	"rateLimit": "rateLimit:\n  limit: 100\n  window: 60s\n  key: consumer   # ip, consumer or global\n",
 	"routes":    "routes:\n  openapi: file:./openapi.yaml   # only its operations pass\n",
-	"meter":     "meter:\n  expose: /_line/usage\n  prices:\n    - operation: createOrder\n      call: 0.01\n    - inputTokens: 2.50    # per million\n      outputTokens: 10.00\n",
+	"meter":     "meter:\n  expose: /_line/usage\n  prices:                # first match wins; errors are never priced\n    - operation: createOrder\n      call: 0.01\n  plans:                 # or price AI calls from published plans, by model\n    url: https://raw.githubusercontent.com/api-evangelist/openai/main/plans/openai-plans-pricing.yml\n  budget: { limit: 50, window: 24h }   # 429 once spent\n",
 	"telemetry": "telemetry:\n  otlp: http://127.0.0.1:4318   # an OpenTelemetry collector\n",
 }
 

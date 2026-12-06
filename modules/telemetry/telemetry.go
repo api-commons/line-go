@@ -68,7 +68,7 @@ func init() {
 		if name == "" {
 			name = "line"
 		}
-		ex := &exporter{bases: []string{strings.TrimSuffix(c.OTLP, "/")}, service: name, signals: c.Signals, client: &http.Client{Timeout: 3 * time.Second}}
+		ex := &exporter{bases: []string{strings.TrimSuffix(c.OTLP, "/")}, service: name, signals: c.Signals, client: &http.Client{Timeout: 3 * time.Second}, setup: s}
 		if b := s.Boundary; b != nil {
 			for _, u := range b.ExtraOTLP {
 				ex.bases = append(ex.bases, strings.TrimSuffix(u, "/"))
@@ -143,6 +143,7 @@ type exporter struct {
 	client                      *http.Client
 	mu                          sync.Mutex
 	pending                     []*record
+	setup                       *line.Setup // for metrics other modules contribute
 }
 
 func (e *exporter) add(r *record) {
@@ -294,6 +295,9 @@ func (e *exporter) metrics(batch []*record) kv {
 			"sum": math.Round(g.sum*1e6) / 1e6, "bucketCounts": counts, "explicitBounds": bounds,
 			"attributes": []kv{str("http.request.method", g.method), num("http.response.status_code", g.status)}})
 	}
-	metric := kv{"name": "http.server.request.duration", "unit": "s", "histogram": kv{"aggregationTemporality": 1, "dataPoints": points}}
-	return kv{"resourceMetrics": []kv{{"resource": e.resource(), "scopeMetrics": []kv{{"scope": scope, "metrics": []kv{metric}}}}}}
+	metrics := []kv{{"name": "http.server.request.duration", "unit": "s", "histogram": kv{"aggregationTemporality": 1, "dataPoints": points}}}
+	for _, more := range e.setup.Metrics {
+		metrics = append(metrics, more()...)
+	}
+	return kv{"resourceMetrics": []kv{{"resource": e.resource(), "scopeMetrics": []kv{{"scope": scope, "metrics": metrics}}}}}
 }

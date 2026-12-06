@@ -35,6 +35,9 @@ type Setup struct {
 	// Endpoints are paths the line answers itself, for GET from loopback
 	// clients only (e.g. meter's usage). Anything else is proxied as usual.
 	Endpoints map[string]http.Handler
+	// Metrics are extra OTLP metric objects other modules contribute to
+	// telemetry's metrics export; each is called at every export.
+	Metrics []func() []map[string]any
 }
 
 // Factory builds a module from its configuration block. It returns an error

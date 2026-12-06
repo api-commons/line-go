@@ -38,6 +38,38 @@ type Floor struct {
 	ID, Version string
 	Limits      []Limit
 	ExtraOTLP   []string // collectors beyond the telemetry module's own
+	Budgets     []Budget // spend caps the meter enforces alongside its own
+}
+
+// Budget caps spend per fixed window, globally or per consumer.
+type Budget struct {
+	Name   string
+	Limit  float64
+	Window time.Duration
+	Key    string
+}
+
+// ParseBudget reads a budget block (line.schema.json#/$defs/budget).
+func ParseBudget(name string, node yaml.Node) (Budget, error) {
+	var b struct {
+		Limit  float64 `yaml:"limit"`
+		Window string  `yaml:"window"`
+		Key    string  `yaml:"key"`
+	}
+	if err := DecodeStrict(node, &b); err != nil {
+		return Budget{}, err
+	}
+	w, err := Duration(b.Window)
+	if err != nil || w == 0 || b.Limit <= 0 {
+		return Budget{}, fmt.Errorf("budget: a positive limit and a window are required")
+	}
+	if b.Key == "" {
+		b.Key = "global"
+	}
+	if b.Key != "global" && b.Key != "consumer" {
+		return Budget{}, fmt.Errorf("budget.key: %q must be global or consumer", b.Key)
+	}
+	return Budget{name, b.Limit, w, b.Key}, nil
 }
 
 type boundaryDoc struct {
@@ -49,8 +81,8 @@ type boundaryDoc struct {
 	Parents  []BoundaryRef        `yaml:"parents"`
 	RawFloor map[string]yaml.Node `yaml:"floor"`
 	Floor    struct {
-		Require                              []string
-		Timeouts, RateLimit, Cors, Telemetry *yaml.Node
+		Require                                      []string
+		Timeouts, RateLimit, Cors, Telemetry, Budget *yaml.Node
 	} `yaml:"-"`
 }
 
@@ -101,6 +133,8 @@ func fetchChain(ref BoundaryRef) ([]chainLink, []byte, error) {
 				d.Floor.Cors = &v
 			case "telemetry":
 				d.Floor.Telemetry = &v
+			case "budget":
+				d.Floor.Budget = &v
 			default:
 				return fmt.Errorf("boundary %s: floor.%s: not a floor setting", ref.URL, k)
 			}
@@ -268,6 +302,20 @@ func effective(c *Config, chain []chainLink) (map[string]yaml.Node, *Floor, erro
 				name = fmt.Sprintf("boundary-%d", i+1)
 			}
 			floor.Limits = append(floor.Limits, Limit{name, l.Limit, w, l.Key})
+		}
+		if f.Budget != nil {
+			name := "boundary"
+			if i > 0 {
+				name = fmt.Sprintf("boundary-%d", i+1)
+			}
+			b, err := ParseBudget(name, *f.Budget)
+			if err != nil {
+				return nil, nil, fmt.Errorf("boundary %s: %w", link.doc.ID, err)
+			}
+			if _, ok := c.Modules["meter"]; !ok {
+				return nil, nil, fmt.Errorf("boundary %s sets a budget, which needs modules.meter to count spend; declare meter", link.doc.ID)
+			}
+			floor.Budgets = append(floor.Budgets, b)
 		}
 		if f.Cors != nil {
 			fm, err := toMap(f.Cors)

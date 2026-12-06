@@ -409,6 +409,12 @@ func writeMeter(w func(string, ...any), forward bool, _ string) {
 		w("    #     call: 0.01")
 		w("    #   - call: 0.001")
 	}
+	w("    # Or price AI calls from the provider's published plans, matched by model (APIs.io")
+	w("    # publishes them for each provider, with the page and date every price was read from):")
+	w("    # plans:")
+	w("    #   url: https://raw.githubusercontent.com/api-evangelist/openai/main/plans/openai-plans-pricing.yml")
+	w("    # Cap spend per window; once it is used up, requests get 429 until the window ends:")
+	w("    # budget: { limit: 50, window: 24h }")
 }
 
 func finish(o InitOptions, text string, res *InitResult) error {
