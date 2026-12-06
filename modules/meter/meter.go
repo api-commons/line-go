@@ -33,11 +33,12 @@ type price struct {
 }
 
 type config struct {
-	Currency string         `yaml:"currency"`
-	Expose   string         `yaml:"expose"`
-	Prices   []price        `yaml:"prices"`
-	Plans    *planRef       `yaml:"plans"`
-	Budget   map[string]any `yaml:"budget"`
+	Currency  string         `yaml:"currency"`
+	Direction string         `yaml:"direction"`
+	Expose    string         `yaml:"expose"`
+	Prices    []price        `yaml:"prices"`
+	Plans     *planRef       `yaml:"plans"`
+	Budget    map[string]any `yaml:"budget"`
 }
 
 type planRef struct {
@@ -226,6 +227,13 @@ func init() {
 		direction := "produced"
 		if s.Config.Mode == "forward" {
 			direction = "consumed"
+		}
+		switch c.Direction {
+		case "":
+		case "produced", "consumed":
+			direction = c.Direction
+		default:
+			return nil, fmt.Errorf("direction: %q must be produced or consumed", c.Direction)
 		}
 		name := s.Config.Name
 		if name == "" {

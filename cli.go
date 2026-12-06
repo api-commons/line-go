@@ -175,8 +175,8 @@ func (e Explanation) Text() string {
 
 // InitOptions are the inputs of `line init`.
 type InitOptions struct {
-	From, Out, Mode, Upstream string
-	Force                     bool
+	From, Out, Mode, Upstream, Direction string
+	Force                                bool
 }
 
 // InitResult is what `line init` wrote, and what to do next.
@@ -253,6 +253,9 @@ func Init(o InitOptions) (*InitResult, error) {
 	}
 	if o.Mode == "" {
 		o.Mode = "reverse"
+	}
+	if o.Direction != "" && o.Direction != "produced" && o.Direction != "consumed" {
+		return nil, fmt.Errorf("--direction: %q must be produced or consumed", o.Direction)
 	}
 	if _, err := os.Stat(o.Out); err == nil && !o.Force {
 		return nil, fmt.Errorf("%s already exists; pass --force to replace it", o.Out)
@@ -362,7 +365,7 @@ func Init(o InitOptions) (*InitResult, error) {
 		w("    openapi: %s", q(spec))
 		res.Modules = append(res.Modules, "routes")
 	}
-	writeMeter(w, false, "")
+	writeMeter(w, false, o.Direction)
 	res.Modules = append(res.Modules, "meter")
 	names := make([]string, 0, len(doc.Components.SecuritySchemes))
 	for n := range doc.Components.SecuritySchemes {
@@ -388,16 +391,25 @@ func Init(o InitOptions) (*InitResult, error) {
 	return res, finish(o, b.String(), res)
 }
 
-func writeMeter(w func(string, ...any), forward bool, _ string) {
-	if forward {
+func writeMeter(w func(string, ...any), forward bool, direction string) {
+	if direction == "consumed" {
+		w("  # The economics of what your application consumes from this provider: calls, bytes,")
+		w("  # AI tokens and cost, by operation and model. Point your SDK's base URL at this line.")
+		w("  # Usage is served at /_line/usage, to this machine only.")
+		w("  meter:")
+		w("    direction: consumed")
+		w("    expose: /_line/usage")
+	} else if forward {
 		w("  # The economics of what your application consumes: calls, bytes, AI tokens and cost,")
 		w("  # by the provider called. Usage is served at /_line/usage, to this machine only.")
 	} else {
 		w("  # The economics of this API: calls, bytes, AI tokens and cost, by operation and")
 		w("  # consumer. Usage is served at /_line/usage, to this machine only.")
 	}
-	w("  meter:")
-	w("    expose: /_line/usage")
+	if direction != "consumed" {
+		w("  meter:")
+		w("    expose: /_line/usage")
+	}
 	w("    # Add prices to see cost (the first matching rule applies; errors are never priced):")
 	w("    # prices:")
 	if forward {

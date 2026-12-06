@@ -38,6 +38,9 @@ type Setup struct {
 	// Metrics are extra OTLP metric objects other modules contribute to
 	// telemetry's metrics export; each is called at every export.
 	Metrics []func() []map[string]any
+	// InForce is every module this build runs, in order: declared by the
+	// line or applied by its boundary.
+	InForce []string
 }
 
 // Factory builds a module from its configuration block. It returns an error
@@ -69,6 +72,11 @@ func Build(c *Config) (http.Handler, *Options, error) {
 func build(c *Config, mods map[string]yaml.Node, floor *Floor, done chan struct{}) (http.Handler, *Options, error) {
 	opts := &Options{}
 	setup := &Setup{Config: c, Options: opts, Boundary: floor, Done: done, Endpoints: map[string]http.Handler{}}
+	for _, name := range Order {
+		if _, ok := mods[name]; ok || (name == "rateLimit" && floor != nil && len(floor.Limits) > 0) {
+			setup.InForce = append(setup.InForce, name)
+		}
+	}
 	var chain []Middleware
 	for _, name := range Order {
 		node, ok := mods[name]

@@ -59,6 +59,7 @@ func main() {
 	mode := fs.String("mode", "reverse", "init: reverse or forward")
 	upstream := fs.String("upstream", "", "init: the API's URL, when the source does not name one")
 	force := fs.Bool("force", false, "init: replace an existing file")
+	direction := fs.String("direction", "", "init: consumed for a reverse line in front of a provider your application calls")
 	// Flags may follow the config path: line check line.yaml --json
 	var pos []string
 	for len(args) > 0 {
@@ -79,7 +80,7 @@ func main() {
 
 	switch cmd {
 	case "init":
-		res, err := line.Init(line.InitOptions{From: *from, Out: *outFile, Mode: *mode, Upstream: *upstream, Force: *force})
+		res, err := line.Init(line.InitOptions{From: *from, Out: *outFile, Mode: *mode, Upstream: *upstream, Direction: *direction, Force: *force})
 		if err != nil {
 			out(*asJSON, map[string]any{"error": err.Error()}, "line init: "+err.Error()+"\n")
 			os.Exit(1)

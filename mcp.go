@@ -38,7 +38,7 @@ var str = map[string]any{"type": "string"}
 
 var mcpTools = []mcpTool{
 	{"line_init", "Write a commented Line configuration that starts as it is, from an OpenAPI, an APIs.json or the URL of an API (or for outbound calls, mode forward). Never overwrites without force.",
-		props([]string{"out"}, map[string]any{"from": str, "out": str, "mode": map[string]any{"enum": []string{"reverse", "forward"}}, "upstream": str, "force": map[string]any{"type": "boolean"}})},
+		props([]string{"out"}, map[string]any{"from": str, "out": str, "mode": map[string]any{"enum": []string{"reverse", "forward"}}, "upstream": str, "direction": map[string]any{"enum": []string{"produced", "consumed"}, "description": "consumed: a reverse line in front of a provider your application calls"}, "force": map[string]any{"type": "boolean"}})},
 	{"line_check", "Would this line start? If not, every reason, with the setting it concerns and a fix to apply.",
 		props([]string{"config"}, map[string]any{"config": str})},
 	{"line_explain", "What this line does, module by module, in plain language.",
@@ -119,7 +119,7 @@ func callTool(name string, a map[string]any) (any, error) {
 	switch name {
 	case "line_init":
 		force, _ := a["force"].(bool)
-		return Init(InitOptions{From: arg(a, "from"), Out: arg(a, "out"), Mode: arg(a, "mode"), Upstream: arg(a, "upstream"), Force: force})
+		return Init(InitOptions{From: arg(a, "from"), Out: arg(a, "out"), Mode: arg(a, "mode"), Upstream: arg(a, "upstream"), Direction: arg(a, "direction"), Force: force})
 	case "line_check":
 		if arg(a, "config") == "" {
 			return nil, fmt.Errorf("config is required: the path of a line configuration")

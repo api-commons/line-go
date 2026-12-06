@@ -225,13 +225,7 @@ func (e *exporter) resource() kv {
 	if e.setup.Config.Upstream != "" {
 		attrs = append(attrs, str("line.upstream", e.setup.Config.Upstream))
 	}
-	var mods []string
-	for _, m := range line.Order {
-		if _, ok := e.setup.Config.Modules[m]; ok {
-			mods = append(mods, m)
-		}
-	}
-	attrs = append(attrs, str("line.modules", strings.Join(mods, ",")))
+	attrs = append(attrs, str("line.modules", strings.Join(e.setup.InForce, ",")))
 	if e.boundaryID != "" {
 		attrs = append(attrs, str("line.boundary.id", e.boundaryID), str("line.boundary.version", e.boundaryVersion))
 	}
