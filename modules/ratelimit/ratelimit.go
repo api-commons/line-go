@@ -33,6 +33,22 @@ type counter struct {
 	line.Limit
 	mu      sync.Mutex
 	windows map[string]*window
+	swept   time.Time
+}
+
+// sweep drops windows that are over, at most once a window, so a line that
+// sees many clients or consumers does not keep every one it ever saw.
+// It reports how many windows are still open. Callers hold c.mu.
+func (c *counter) sweep(now time.Time) int {
+	if now.Sub(c.swept) >= c.Window {
+		for k, w := range c.windows {
+			if now.Sub(w.start) >= c.Window {
+				delete(c.windows, k)
+			}
+		}
+		c.swept = now
+	}
+	return len(c.windows)
 }
 
 func (c *counter) key(r *http.Request) string {
@@ -59,6 +75,7 @@ func (c *counter) hit(r *http.Request, now time.Time) (count, t int) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.sweep(now)
 	win := c.windows[k]
 	if win == nil || now.Sub(win.start) >= c.Window {
 		win = &window{start: now}
@@ -104,6 +121,16 @@ func init() {
 		planCounter := func(p *line.PlanLimits) *counter {
 			planMu.Lock()
 			defer planMu.Unlock()
+			for id, pc := range plans { // settings replaced by a refresh, once their windows are over
+				if id != p.ID {
+					pc.mu.Lock()
+					open := pc.sweep(time.Now())
+					pc.mu.Unlock()
+					if open == 0 {
+						delete(plans, id)
+					}
+				}
+			}
 			c := plans[p.ID]
 			if c == nil {
 				c = &counter{Limit: *p.Rate, windows: map[string]*window{}}

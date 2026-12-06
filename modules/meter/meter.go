@@ -222,9 +222,11 @@ func init() {
 			budgets = append(budgets, s.Boundary.Budgets...)
 		}
 		type spend struct {
-			start time.Time
-			cost  float64
+			start  time.Time
+			window time.Duration
+			cost   float64
 		}
+		var swept time.Time
 		spent := map[string]*spend{} // budget name + key -> spend in its current window
 		direction := "produced"
 		if s.Config.Mode == "forward" {
@@ -430,6 +432,14 @@ func init() {
 					usage[key] = u
 				}
 				u.add(n)
+				if now.Sub(swept) >= time.Minute { // spend in windows that are over
+					for k, sp := range spent {
+						if now.Sub(sp.start) >= sp.window {
+							delete(spent, k)
+						}
+					}
+					swept = now
+				}
 				for _, b := range budgets {
 					if b.Shared != nil {
 						if n.Cost > 0 {
@@ -440,7 +450,7 @@ func init() {
 					k := budgetKey(b)
 					sp := spent[k]
 					if sp == nil || now.Sub(sp.start) >= b.Window {
-						sp = &spend{start: now}
+						sp = &spend{start: now, window: b.Window}
 						spent[k] = sp
 					}
 					sp.cost += n.Cost
