@@ -4,6 +4,7 @@
 //	line init --from <source>     write a commented configuration
 //	line check <config> [--json]  would it start? if not, why, and how to fix it
 //	line explain <config> [--json]
+//	line mcp                      the same, as an MCP server over stdio
 //
 // This command includes every module. A smaller binary is the same file with
 // fewer module imports: a line has exactly the modules it is built with.
@@ -40,6 +41,9 @@ func main() {
 	cmd := "run"
 	if len(args) > 0 {
 		switch args[0] {
+		case "mcp":
+			line.ServeMCP(os.Stdin, os.Stdout)
+			return
 		case "run", "init", "check", "explain":
 			cmd, args = args[0], args[1:]
 		case "--version", "-version":
