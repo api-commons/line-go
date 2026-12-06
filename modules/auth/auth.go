@@ -5,8 +5,11 @@ package auth
 import (
 	"crypto/subtle"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	line "github.com/api-commons/line-go"
 	"gopkg.in/yaml.v3"
@@ -15,7 +18,9 @@ import (
 type apiKeyConfig struct {
 	In   string `yaml:"in"`
 	Name string `yaml:"name"`
-	Keys string `yaml:"keys"`
+	Keys    string `yaml:"keys"`
+	Key     string `yaml:"key"`     // the JWK an http(s) keys list must be signed with
+	Refresh string `yaml:"refresh"` // how often an http(s) keys list is re-fetched
 }
 
 type jwtConfig struct {
@@ -33,11 +38,13 @@ type keyEntry struct {
 	Consumer string `yaml:"consumer"`
 	Key      string `yaml:"key"`
 	SHA256   string `yaml:"sha256"`
+	Plan     string `yaml:"plan"`
 }
 
 // verdict is one method's answer: the consumer it accepts, or why not.
 type verdict struct {
 	consumer          string
+	plan              string
 	insufficientScope bool
 }
 
@@ -53,7 +60,7 @@ func init() {
 		var methods []func(*http.Request) verdict
 		challenge := ""
 		if c.APIKey != nil {
-			m, err := apiKeyMethod(c.APIKey)
+			m, err := apiKeyMethod(s, c.APIKey)
 			if err != nil {
 				return nil, fmt.Errorf("apiKey: %w", err)
 			}
@@ -73,7 +80,11 @@ func init() {
 				for _, m := range methods {
 					v := m(r)
 					if v.consumer != "" {
-						next.ServeHTTP(w, line.WithConsumer(r, v.consumer))
+						r = line.WithConsumer(r, v.consumer)
+						if v.plan != "" {
+							r = line.WithPlan(r, v.plan)
+						}
+						next.ServeHTTP(w, r)
 						return
 					}
 					scopeShort = scopeShort || v.insufficientScope
@@ -90,13 +101,17 @@ func init() {
 	})
 }
 
-func apiKeyMethod(c *apiKeyConfig) (func(*http.Request) verdict, error) {
-	if (c.In != "header" && c.In != "query") || c.Name == "" || c.Keys == "" {
-		return nil, fmt.Errorf("needs in (header or query), name and keys")
-	}
+// loadKeys reads and checks a keys document; one at an http(s) URL with a
+// pinned key must carry a valid detached signature.
+func loadKeys(c *apiKeyConfig) ([]keyEntry, error) {
 	raw, err := line.ReadSource(c.Keys)
 	if err != nil {
 		return nil, fmt.Errorf("keys: %w", err)
+	}
+	if c.Key != "" {
+		if err := line.VerifySigned(c.Keys, c.Key, raw); err != nil {
+			return nil, fmt.Errorf("keys: %w", err)
+		}
 	}
 	var doc struct {
 		Keys []keyEntry `yaml:"keys"`
@@ -109,6 +124,46 @@ func apiKeyMethod(c *apiKeyConfig) (func(*http.Request) verdict, error) {
 			return nil, fmt.Errorf("keys[%d]: needs a consumer and exactly one of key or sha256", i)
 		}
 	}
+	return doc.Keys, nil
+}
+
+func apiKeyMethod(s *line.Setup, c *apiKeyConfig) (func(*http.Request) verdict, error) {
+	if (c.In != "header" && c.In != "query") || c.Name == "" || c.Keys == "" {
+		return nil, fmt.Errorf("needs in (header or query), name and keys")
+	}
+	remote := strings.HasPrefix(c.Keys, "http://") || strings.HasPrefix(c.Keys, "https://")
+	every := 60 * time.Second
+	if c.Refresh != "" {
+		d, err := time.ParseDuration(c.Refresh)
+		if err != nil || d <= 0 {
+			return nil, fmt.Errorf("refresh: a duration like 60s")
+		}
+		every = d
+	}
+	first, err := loadKeys(c)
+	if err != nil {
+		return nil, err
+	}
+	var list atomic.Pointer[[]keyEntry]
+	list.Store(&first)
+	if remote {
+		go func() {
+			t := time.NewTicker(every)
+			defer t.Stop()
+			for {
+				select {
+				case <-s.Done:
+					return
+				case <-t.C:
+					if keys, err := loadKeys(c); err != nil {
+						log.Printf("line: auth: keeping the last good consumer list: %v", err)
+					} else {
+						list.Store(&keys)
+					}
+				}
+			}
+		}()
+	}
 	return func(r *http.Request) verdict {
 		presented := r.Header.Get(c.Name)
 		if c.In == "query" {
@@ -118,10 +173,10 @@ func apiKeyMethod(c *apiKeyConfig) (func(*http.Request) verdict, error) {
 			return verdict{}
 		}
 		digest := line.SHA256Hex(presented)
-		for _, k := range doc.Keys {
+		for _, k := range *list.Load() {
 			if (k.Key != "" && subtle.ConstantTimeCompare([]byte(k.Key), []byte(presented)) == 1) ||
 				(k.SHA256 != "" && subtle.ConstantTimeCompare([]byte(strings.ToLower(k.SHA256)), []byte(digest)) == 1) {
-				return verdict{consumer: k.Consumer}
+				return verdict{consumer: k.Consumer, plan: k.Plan}
 			}
 		}
 		return verdict{}

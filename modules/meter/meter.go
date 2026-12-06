@@ -26,6 +26,7 @@ type price struct {
 	Operation    string   `yaml:"operation"`
 	Host         string   `yaml:"host"`
 	Method       string   `yaml:"method"`
+	Plan         string   `yaml:"plan"`
 	Call         *float64 `yaml:"call"`
 	Megabyte     *float64 `yaml:"megabyte"`
 	InputTokens  *float64 `yaml:"inputTokens"`
@@ -143,6 +144,7 @@ type Counts struct {
 	Operation    string  `json:"operation,omitempty"`
 	Consumer     string  `json:"consumer,omitempty"`
 	Model        string  `json:"model,omitempty"`
+	Plan         string  `json:"plan,omitempty"`
 	Calls        int64   `json:"calls"`
 	Errors       int64   `json:"errors"`
 	BytesIn      int64   `json:"bytesIn"`
@@ -241,7 +243,7 @@ func init() {
 		}
 		since := time.Now().UTC().Format(time.RFC3339)
 		var mu sync.Mutex
-		usage := map[[3]string]*Counts{}
+		usage := map[[4]string]*Counts{}
 
 		if c.Expose != "" {
 			s.Endpoints[c.Expose] = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -289,6 +291,9 @@ func init() {
 					str("line.meter.direction", direction), str("line.meter.currency", c.Currency)}
 				if u.Model != "" {
 					attrs = append(attrs, str("line.meter.model", u.Model))
+				}
+				if u.Plan != "" {
+					attrs = append(attrs, str("line.meter.plan", u.Plan))
 				}
 				p := kv{"attributes": append(attrs, extra...), "startTimeUnixNano": t0, "timeUnixNano": now}
 				if f, ok := v.(float64); ok {
@@ -387,7 +392,7 @@ func init() {
 						op = r.Method + " /" + seg
 					}
 				}
-				consumer := who
+				consumer, plan := who, line.Plan(r)
 				if consumer == "" {
 					consumer = "anonymous"
 				}
@@ -399,7 +404,7 @@ func init() {
 				} else {
 					priced := false
 					for _, p := range c.Prices {
-						if (p.Operation == "" || p.Operation == op) && (p.Host == "" || strings.EqualFold(p.Host, host)) && (p.Method == "" || strings.EqualFold(p.Method, r.Method)) {
+						if (p.Operation == "" || p.Operation == op) && (p.Host == "" || strings.EqualFold(p.Host, host)) && (p.Method == "" || strings.EqualFold(p.Method, r.Method)) && (p.Plan == "" || p.Plan == plan) {
 							n.Cost = f(p.Call) + f(p.Megabyte)*float64(n.BytesIn+n.BytesOut)/1e6 +
 								f(p.InputTokens)*float64(n.InputTokens)/1e6 + f(p.OutputTokens)*float64(n.OutputTokens)/1e6
 							priced = true
@@ -412,12 +417,12 @@ func init() {
 						}
 					}
 				}
-				key := [3]string{op, consumer, model}
+				key := [4]string{op, consumer, model, plan}
 				now := time.Now()
 				mu.Lock()
 				u := usage[key]
 				if u == nil {
-					u = &Counts{Operation: op, Consumer: consumer, Model: model}
+					u = &Counts{Operation: op, Consumer: consumer, Model: model, Plan: plan}
 					usage[key] = u
 				}
 				u.add(n)

@@ -174,6 +174,10 @@ func fetchChain(ref BoundaryRef) ([]chainLink, []byte, error) {
 	return out, all.Bytes(), nil
 }
 
+// VerifySigned checks a document fetched from url against the detached
+// ES256 signature at <url>.sig, made by the JWK at key.
+func VerifySigned(url, key string, raw []byte) error { return verify(BoundaryRef{URL: url, Key: key}, raw) }
+
 // verify checks the detached ES256 signature at <url>.sig against the pinned JWK.
 func verify(ref BoundaryRef, raw []byte) error {
 	keyRaw, err := ReadSource(ref.Key)

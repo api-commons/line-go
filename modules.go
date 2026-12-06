@@ -171,6 +171,7 @@ type ctxKey int
 const (
 	consumerKey ctxKey = iota
 	operationKey
+	planKey
 )
 
 // WithOperation records the operation routes matched (an OpenAPI operationId).
@@ -191,6 +192,17 @@ func isLoopback(ip string) bool {
 // WithConsumer records the identity auth established for a request.
 func WithConsumer(r *http.Request, consumer string) *http.Request {
 	return r.WithContext(context.WithValue(r.Context(), consumerKey, consumer))
+}
+
+// WithPlan records the plan of the consumer auth established.
+func WithPlan(r *http.Request, plan string) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), planKey, plan))
+}
+
+// Plan is the plan of the consumer auth established, or "".
+func Plan(r *http.Request) string {
+	s, _ := r.Context().Value(planKey).(string)
+	return s
 }
 
 // Consumer is the identity auth established for a request, or "".
