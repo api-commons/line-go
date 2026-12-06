@@ -331,11 +331,27 @@ func init() {
 					}
 					return b.Name
 				}
+				sharedID := func(b line.Budget) string {
+					switch {
+					case b.Key == "consumer" && who != "":
+						return "budget/" + b.Name + "/consumer:" + who
+					case b.Key == "consumer":
+						return "budget/" + b.Name + "/ip:" + line.ClientIP(r)
+					}
+					return "budget/" + b.Name + "/global"
+				}
 				if len(budgets) > 0 {
 					now := time.Now()
 					mu.Lock()
 					retry := 0
 					for _, b := range budgets {
+						if b.Shared != nil {
+							start := line.Window(now, b.Window)
+							if b.Shared.Known(sharedID(b), b.Window, start) >= b.Limit-1e-9 {
+								retry = max(retry, int(math.Ceil(time.Unix(start, 0).Add(b.Window).Sub(now).Seconds())))
+							}
+							continue
+						}
 						sp := spent[budgetKey(b)]
 						if sp != nil && now.Sub(sp.start) < b.Window && sp.cost >= b.Limit-1e-9 {
 							retry = max(retry, int(math.Ceil(sp.start.Add(b.Window).Sub(now).Seconds())))
@@ -406,6 +422,12 @@ func init() {
 				}
 				u.add(n)
 				for _, b := range budgets {
+					if b.Shared != nil {
+						if n.Cost > 0 {
+							b.Shared.Add(sharedID(b), b.Window, line.Window(now, b.Window), n.Cost)
+						}
+						continue
+					}
 					k := budgetKey(b)
 					sp := spent[k]
 					if sp == nil || now.Sub(sp.start) >= b.Window {

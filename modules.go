@@ -77,6 +77,11 @@ func build(c *Config, mods map[string]yaml.Node, floor *Floor, done chan struct{
 			setup.InForce = append(setup.InForce, name)
 		}
 	}
+	if floor != nil {
+		for _, sh := range floor.shared {
+			go sh.loop(done)
+		}
+	}
 	var chain []Middleware
 	for _, name := range Order {
 		node, ok := mods[name]

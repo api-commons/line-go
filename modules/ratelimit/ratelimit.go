@@ -48,9 +48,15 @@ func (c *counter) key(r *http.Request) string {
 	return "global"
 }
 
-// hit counts one request and returns what is left and the seconds until reset.
+// hit counts one request and returns the count and the seconds until reset.
+// A shared limit counts across its boundary, in clock-aligned windows.
 func (c *counter) hit(r *http.Request, now time.Time) (count, t int) {
 	k := c.key(r)
+	if c.Shared != nil {
+		start := line.Window(now, c.Window)
+		n := c.Shared.Add("rateLimit/"+c.Name+"/"+k, c.Window, start, 1)
+		return int(math.Round(n)), int(math.Ceil(time.Unix(start, 0).Add(c.Window).Sub(now).Seconds()))
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	win := c.windows[k]

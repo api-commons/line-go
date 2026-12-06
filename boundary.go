@@ -31,6 +31,7 @@ type Limit struct {
 	Limit  int
 	Window time.Duration
 	Key    string
+	Shared *Shared // counted across the boundary, when it names state
 }
 
 // Floor is what the boundary chain contributes to a line's modules.
@@ -39,6 +40,7 @@ type Floor struct {
 	Limits      []Limit
 	ExtraOTLP   []string // collectors beyond the telemetry module's own
 	Budgets     []Budget // spend caps the meter enforces alongside its own
+	shared      []*Shared
 }
 
 // Budget caps spend per fixed window, globally or per consumer.
@@ -47,6 +49,7 @@ type Budget struct {
 	Limit  float64
 	Window time.Duration
 	Key    string
+	Shared *Shared
 }
 
 // ParseBudget reads a budget block (line.schema.json#/$defs/budget).
@@ -69,16 +72,19 @@ func ParseBudget(name string, node yaml.Node) (Budget, error) {
 	if b.Key != "global" && b.Key != "consumer" {
 		return Budget{}, fmt.Errorf("budget.key: %q must be global or consumer", b.Key)
 	}
-	return Budget{name, b.Limit, w, b.Key}, nil
+	return Budget{Name: name, Limit: b.Limit, Window: w, Key: b.Key}, nil
 }
 
 type boundaryDoc struct {
-	Boundary string               `yaml:"boundary"`
-	ID       string               `yaml:"id"`
-	Version  string               `yaml:"version"`
-	Owner    string               `yaml:"owner"`
-	Refresh  string               `yaml:"refresh"`
-	Parents  []BoundaryRef        `yaml:"parents"`
+	Boundary string        `yaml:"boundary"`
+	ID       string        `yaml:"id"`
+	Version  string        `yaml:"version"`
+	Owner    string        `yaml:"owner"`
+	Refresh  string        `yaml:"refresh"`
+	Parents  []BoundaryRef `yaml:"parents"`
+	State    *struct {
+		URL string `yaml:"url"`
+	} `yaml:"state"`
 	RawFloor map[string]yaml.Node `yaml:"floor"`
 	Floor    struct {
 		Require                                      []string
@@ -138,6 +144,9 @@ func fetchChain(ref BoundaryRef) ([]chainLink, []byte, error) {
 			default:
 				return fmt.Errorf("boundary %s: floor.%s: not a floor setting", ref.URL, k)
 			}
+		}
+		if d.State != nil && d.State.URL == "" {
+			return fmt.Errorf("boundary %s: state.url: required", ref.URL)
 		}
 		if d.Boundary != "0.1" || d.ID == "" || d.Version == "" || d.RawFloor == nil {
 			return fmt.Errorf("boundary %s: boundary 0.1, id and version are required", ref.URL)
@@ -253,6 +262,11 @@ func effective(c *Config, chain []chainLink) (map[string]yaml.Node, *Floor, erro
 	floor := &Floor{ID: chain[0].doc.ID, Version: chain[0].doc.Version}
 	for i, link := range chain {
 		f := link.doc.Floor
+		var shared *Shared
+		if link.doc.State != nil {
+			shared = newShared(link.doc.State.URL, link.doc.ID)
+			floor.shared = append(floor.shared, shared)
+		}
 		for _, r := range f.Require {
 			if _, ok := c.Modules[r]; !ok {
 				return nil, nil, fmt.Errorf("boundary %s requires modules.%s, which this line does not declare", link.doc.ID, r)
@@ -301,7 +315,7 @@ func effective(c *Config, chain []chainLink) (map[string]yaml.Node, *Floor, erro
 			if i > 0 {
 				name = fmt.Sprintf("boundary-%d", i+1)
 			}
-			floor.Limits = append(floor.Limits, Limit{name, l.Limit, w, l.Key})
+			floor.Limits = append(floor.Limits, Limit{name, l.Limit, w, l.Key, shared})
 		}
 		if f.Budget != nil {
 			name := "boundary"
@@ -315,6 +329,7 @@ func effective(c *Config, chain []chainLink) (map[string]yaml.Node, *Floor, erro
 			if _, ok := c.Modules["meter"]; !ok {
 				return nil, nil, fmt.Errorf("boundary %s sets a budget, which needs modules.meter to count spend; declare meter", link.doc.ID)
 			}
+			b.Shared = shared
 			floor.Budgets = append(floor.Budgets, b)
 		}
 		if f.Cors != nil {
