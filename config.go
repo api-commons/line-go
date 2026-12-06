@@ -72,6 +72,11 @@ func (c *Config) Validate() error {
 	if !listenPattern.MatchString(c.Listen) {
 		errs = append(errs, fmt.Sprintf("listen: %q must be host:port", c.Listen))
 	}
+	if c.Mode == "forward" {
+		if _, ok := c.Modules["routes"]; ok {
+			errs = append(errs, "modules.routes: reverse mode only")
+		}
+	}
 	if c.Boundary != "" {
 		errs = append(errs, "boundary: boundaries are not implemented in this build")
 	}

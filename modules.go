@@ -1,14 +1,153 @@
 package line
 
-import "net/http"
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
 
-// Module wraps a line's handler with one capability. A module is registered
-// by its package's init, so a build that does not import it does not have it.
-type Module interface {
-	Wrap(next http.Handler, config []byte) (http.Handler, error)
+	"gopkg.in/yaml.v3"
+)
+
+// Order is the order modules apply in, outermost first (MODULES.md).
+var Order = []string{"telemetry", "cors", "auth", "rateLimit", "routes", "timeouts"}
+
+// Middleware wraps a handler with one capability.
+type Middleware func(http.Handler) http.Handler
+
+// Setup is what a module receives when the line starts. A module may adjust
+// the core proxy's Options and may return a Middleware (or nil).
+type Setup struct {
+	Config  *Config
+	Options *Options
 }
 
-var modules = map[string]Module{}
+// Factory builds a module from its configuration block. It returns an error
+// for any setting it cannot honor, and the line refuses to start.
+type Factory func(s *Setup, node yaml.Node) (Middleware, error)
 
-// Register makes a module available under the name it has in line.schema.json.
-func Register(name string, m Module) { modules[name] = m }
+var modules = map[string]Factory{}
+
+// Register makes a module available under its name in line.schema.json.
+// Module packages call it from init, so a binary has exactly the modules it imports.
+func Register(name string, f Factory) { modules[name] = f }
+
+// Options are the settings of the core proxy that modules may change.
+type Options struct {
+	ConnectTimeout        time.Duration
+	ResponseHeaderTimeout time.Duration
+	IdleTimeout           time.Duration
+	// Target picks where a reverse-mode request goes: the base URL and the
+	// escaped path to append to it. nil means the line's upstream and the request path.
+	Target func(r *http.Request) (*url.URL, string)
+}
+
+// Build validates nothing new; it runs each declared module's factory in
+// order and returns the full handler plus the options the server needs.
+func Build(c *Config) (http.Handler, *Options, error) {
+	opts := &Options{}
+	setup := &Setup{Config: c, Options: opts}
+	var chain []Middleware
+	for _, name := range Order {
+		node, ok := c.Modules[name]
+		if !ok {
+			continue
+		}
+		mw, err := modules[name](setup, node)
+		if err != nil {
+			return nil, nil, fmt.Errorf("modules.%s: %w", name, err)
+		}
+		if mw != nil {
+			chain = append(chain, mw)
+		}
+	}
+	h := Handler(c, opts)
+	for i := len(chain) - 1; i >= 0; i-- {
+		h = chain[i](h)
+	}
+	return h, opts, nil
+}
+
+// DecodeStrict decodes a module's configuration block, refusing unknown keys.
+func DecodeStrict(node yaml.Node, v any) error {
+	raw, err := yaml.Marshal(&node)
+	if err != nil {
+		return err
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	return dec.Decode(v)
+}
+
+// Duration parses a Line duration (250ms, 30s, 5m, 1h).
+func Duration(s string) (time.Duration, error) {
+	if s == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("%q is not a duration", s)
+	}
+	return d, nil
+}
+
+// ReadSource reads a file: or http(s): URL named in a configuration.
+func ReadSource(uri string) ([]byte, error) {
+	u, err := url.Parse(uri)
+	if err != nil {
+		return nil, err
+	}
+	switch u.Scheme {
+	case "file":
+		return os.ReadFile(u.Path)
+	case "http", "https":
+		client := &http.Client{Timeout: 10 * time.Second}
+		resp, err := client.Get(uri)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 {
+			return nil, fmt.Errorf("%s: HTTP %d", uri, resp.StatusCode)
+		}
+		return io.ReadAll(resp.Body)
+	}
+	return nil, fmt.Errorf("%s: unsupported scheme", uri)
+}
+
+// SHA256Hex is the lowercase hex SHA-256 of s.
+func SHA256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+type ctxKey int
+
+const consumerKey ctxKey = 0
+
+// WithConsumer records the identity auth established for a request.
+func WithConsumer(r *http.Request, consumer string) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), consumerKey, consumer))
+}
+
+// Consumer is the identity auth established for a request, or "".
+func Consumer(r *http.Request) string {
+	s, _ := r.Context().Value(consumerKey).(string)
+	return s
+}
+
+// ClientIP is the address the request came from.
+func ClientIP(r *http.Request) string {
+	i := strings.LastIndex(r.RemoteAddr, ":")
+	if i < 0 {
+		return r.RemoteAddr
+	}
+	return strings.Trim(r.RemoteAddr[:i], "[]")
+}

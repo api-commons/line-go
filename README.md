@@ -18,14 +18,14 @@ Built on the standard library's `net/http` and `httputil.ReverseProxy`; the only
 
 ## Status
 
-Passes the Line 0.1 **core** conformance suite (10 of 10). No modules yet: a configuration that declares one, or a `boundary`, is refused at startup, as the specification requires. A line never ignores a setting.
+Passes the full Line 0.1 conformance suite: 10 core cases and 44 module cases (54 of 54). Modules: `timeouts`, `cors`, `auth` (API key, JWT with RS256/ES256 from the issuer's published keys), `rateLimit` (IETF RateLimit headers), `routes` (prefix rules, OpenAPI operation matching), `telemetry` (OpenTelemetry traces, logs and metrics over OTLP/HTTP JSON, W3C Trace Context). `routes.overlay` and `boundary` are not provided yet, so declaring them is a refusal to start, as the specification requires.
 
 ```sh
 go build -o bin/line ./cmd/line
 node ../line-spec/conformance/run.mjs --cmd "./bin/line {config}"
 ```
 
-Modules will ship as separate Go packages that register themselves when imported, so a binary contains only the modules it was built with.
+Each module is its own Go package under `modules/` that registers itself when imported. `cmd/line` imports all six; a build that leaves an import out does not contain that module, and refuses any configuration that declares it.
 
 ## License
 
