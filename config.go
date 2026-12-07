@@ -66,9 +66,6 @@ func (c *Config) Validate() error {
 	}
 	switch c.Mode {
 	case "reverse":
-		if c.Health != "" && !strings.HasPrefix(c.Health, "/") {
-			add("health", "a path starting with /")
-		}
 		if c.Upstream == "" {
 			add("upstream", "required in reverse mode")
 		} else if u, err := url.Parse(c.Upstream); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -88,6 +85,9 @@ func (c *Config) Validate() error {
 		if _, ok := c.Modules["routes"]; ok {
 			add("modules.routes", "reverse mode only")
 		}
+	}
+	if c.Health != "" && !strings.HasPrefix(c.Health, "/") {
+		add("health", "a path starting with /")
 	}
 	if c.Boundary != nil && c.Boundary.URL == "" {
 		add("boundary.url", "required")
