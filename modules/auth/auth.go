@@ -271,7 +271,7 @@ func anonymousMethod(a *anonymousConfig, c config, plans func(string) *line.Plan
 		}
 		if k := c.APIKey; k != nil {
 			if k.In == "query" {
-				return r.URL.Query().Has(k.Name)
+				return r.URL.Query().Get(k.Name) != ""
 			}
 			return r.Header.Get(k.Name) != ""
 		}
@@ -346,8 +346,13 @@ func loadKeys(c *apiKeyConfig, metered bool) (*keyList, error) {
 			}
 			rates = []rate{one}
 		}
+		seen := map[time.Duration]bool{}
 		for _, rl := range rates {
 			w, err := line.Duration(rl.Window)
+			if seen[w] {
+				return nil, fmt.Errorf("keys: plans.%s.rateLimit: two limits with the window %s", name, rl.Window)
+			}
+			seen[w] = true
 			if err != nil || w == 0 || rl.Limit < 1 {
 				return nil, fmt.Errorf("keys: plans.%s.rateLimit: a limit of at least 1 and a window like 60s", name)
 			}
