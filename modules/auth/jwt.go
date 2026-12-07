@@ -130,7 +130,7 @@ func jwtMethod(c *jwtConfig, plans func(string) *line.PlanLimits) func(*http.Req
 		if cl.Nbf != nil && now.Add(leeway).Before(time.Unix(int64(*cl.Nbf), 0)) {
 			return verdict{}
 		}
-		if want := c.audiencesFor(r.URL.Path); len(want) > 0 && !audience(cl.Aud, want) {
+		if want, checked := c.audiencesFor(r.URL.Path); checked && !audience(cl.Aud, want) {
 			return verdict{}
 		}
 		granted := cl.Scp
@@ -152,8 +152,10 @@ func jwtMethod(c *jwtConfig, plans func(string) *line.PlanLimits) func(*http.Req
 }
 
 // audiencesFor is the audiences a token must carry one of on this path: the
-// longest matching audiences prefix's, else the line-wide ones.
-func (c *jwtConfig) audiencesFor(path string) []string {
+// longest matching audiences prefix's, else the line-wide ones. checked is
+// false only when none are configured; a prefix whose audiences all drop out
+// (no {segment}) lets no token through.
+func (c *jwtConfig) audiencesFor(path string) ([]string, bool) {
 	best := -1
 	for i, a := range c.Audiences {
 		if pathUnder(path, a.Prefix) && (best < 0 || len(a.Prefix) > len(c.Audiences[best].Prefix)) {
@@ -161,7 +163,7 @@ func (c *jwtConfig) audiencesFor(path string) []string {
 		}
 	}
 	if best < 0 {
-		return c.audience
+		return c.audience, len(c.audience) > 0
 	}
 	a := c.Audiences[best]
 	seg, _, _ := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(path, strings.TrimSuffix(a.Prefix, "/")), "/"), "/")
@@ -175,7 +177,7 @@ func (c *jwtConfig) audiencesFor(path string) []string {
 		}
 		out = append(out, x)
 	}
-	return out
+	return out, true
 }
 
 func pathUnder(path, prefix string) bool {
