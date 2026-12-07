@@ -6,8 +6,10 @@
 //	line explain <config> [--json]
 //	line mcp                      the same, as an MCP server over stdio
 //
-// This command includes every module. A smaller binary is the same file with
-// fewer module imports: a line has exactly the modules it is built with.
+//	line build <config> [--out <file>]  a binary with only the modules this line runs
+//
+// This command includes every module unless built with line_no_<module> tags;
+// a line has exactly the modules it is built with (mod_*.go).
 package main
 
 import (
@@ -19,13 +21,6 @@ import (
 	"os"
 
 	line "github.com/api-commons/line-go"
-	_ "github.com/api-commons/line-go/modules/auth"
-	_ "github.com/api-commons/line-go/modules/cors"
-	_ "github.com/api-commons/line-go/modules/meter"
-	_ "github.com/api-commons/line-go/modules/ratelimit"
-	_ "github.com/api-commons/line-go/modules/routes"
-	_ "github.com/api-commons/line-go/modules/telemetry"
-	_ "github.com/api-commons/line-go/modules/timeouts"
 )
 
 func out(asJSON bool, v any, text string) {
@@ -44,7 +39,7 @@ func main() {
 		case "mcp":
 			line.ServeMCP(os.Stdin, os.Stdout)
 			return
-		case "run", "init", "check", "explain":
+		case "run", "init", "check", "explain", "build":
 			cmd, args = args[0], args[1:]
 		case "--version", "-version":
 			fmt.Println("line-go, Line specification", line.SpecVersion)
@@ -55,7 +50,7 @@ func main() {
 	asJSON := fs.Bool("json", false, "answer in JSON")
 	config := fs.String("config", "", "path to the line configuration")
 	from := fs.String("from", "", "init: an OpenAPI, an APIs.json, or the URL of an API")
-	outFile := fs.String("out", "line.yaml", "init: the file to write")
+	outFile := fs.String("out", "", "init: the file to write (line.yaml); build: the binary to write (line)")
 	mode := fs.String("mode", "reverse", "init: reverse or forward")
 	upstream := fs.String("upstream", "", "init: the API's URL, when the source does not name one")
 	force := fs.Bool("force", false, "init: replace an existing file")
@@ -80,6 +75,9 @@ func main() {
 
 	switch cmd {
 	case "init":
+		if *outFile == "" {
+			*outFile = "line.yaml"
+		}
 		res, err := line.Init(line.InitOptions{From: *from, Out: *outFile, Mode: *mode, Upstream: *upstream, Direction: *direction, Force: *force})
 		if err != nil {
 			out(*asJSON, map[string]any{"error": err.Error()}, "line init: "+err.Error()+"\n")
@@ -101,6 +99,19 @@ func main() {
 		}
 		out(*asJSON, map[string]any{"valid": false, "errors": issues}, text)
 		os.Exit(1)
+	case "build":
+		if *config == "" {
+			usage()
+		}
+		if *outFile == "" {
+			*outFile = "line"
+		}
+		res, err := build(*config, *outFile)
+		if err != nil {
+			out(*asJSON, map[string]any{"error": err.Error()}, "line build: "+err.Error()+"\n")
+			os.Exit(1)
+		}
+		out(*asJSON, res, fmt.Sprintf("wrote %s (%d bytes) with %v\n", res.Written, res.Bytes, res.Modules))
 	case "explain":
 		if *config == "" {
 			usage()

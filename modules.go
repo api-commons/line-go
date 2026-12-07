@@ -88,6 +88,9 @@ func build(c *Config, mods map[string]yaml.Node, floor *Floor, done chan struct{
 		if !ok && !implied(name, mods, floor) {
 			continue
 		}
+		if !Provided(name) {
+			return nil, nil, fmt.Errorf("modules.%s: %w", name, missing(name))
+		}
 		mw, err := modules[name](setup, node)
 		if err != nil {
 			return nil, nil, fmt.Errorf("modules.%s: %w", name, err)

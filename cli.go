@@ -56,7 +56,7 @@ func fixFor(path, msg string) string {
 			names = append(names, n)
 		}
 		sort.Strings(names)
-		return "remove it, or use a module this build provides: " + strings.Join(names, ", ")
+		return "remove it, use a module this build provides (" + strings.Join(names, ", ") + "), or run `line build <config>` with the full line for a binary that has it"
 	case path == "modules.routes" && strings.Contains(msg, "reverse"):
 		return "remove routes, or set mode: reverse"
 	case strings.HasPrefix(path, "modules."):
