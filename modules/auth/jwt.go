@@ -109,9 +109,10 @@ type claims struct {
 	Nbf   *float64        `json:"nbf"`
 	Scope string          `json:"scope"`
 	Scp   []string        `json:"scp"`
+	all   map[string]any
 }
 
-func jwtMethod(c *jwtConfig) func(*http.Request) verdict {
+func jwtMethod(c *jwtConfig, plans func(string) *line.PlanLimits) func(*http.Request) verdict {
 	ks := &keySet{issuer: c.Issuer}
 	return func(r *http.Request) verdict {
 		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -129,7 +130,7 @@ func jwtMethod(c *jwtConfig) func(*http.Request) verdict {
 		if cl.Nbf != nil && now.Add(leeway).Before(time.Unix(int64(*cl.Nbf), 0)) {
 			return verdict{}
 		}
-		if c.Audience != "" && !audience(cl.Aud, c.Audience) {
+		if want := c.audiencesFor(r.URL.Path); len(want) > 0 && !audience(cl.Aud, want) {
 			return verdict{}
 		}
 		granted := cl.Scp
@@ -145,8 +146,53 @@ func jwtMethod(c *jwtConfig) func(*http.Request) verdict {
 		if consumer == "" {
 			consumer = "jwt"
 		}
-		return verdict{consumer: consumer}
+		plan := c.planOf(cl, granted)
+		return verdict{consumer: consumer, plan: plan, limits: plans(plan)}
 	}
+}
+
+// audiencesFor is the audiences a token must carry one of on this path: the
+// longest matching audiences prefix's, else the line-wide ones.
+func (c *jwtConfig) audiencesFor(path string) []string {
+	best := -1
+	for i, a := range c.Audiences {
+		if pathUnder(path, a.Prefix) && (best < 0 || len(a.Prefix) > len(c.Audiences[best].Prefix)) {
+			best = i
+		}
+	}
+	if best < 0 {
+		return c.audience
+	}
+	a := c.Audiences[best]
+	seg, _, _ := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(path, strings.TrimSuffix(a.Prefix, "/")), "/"), "/")
+	var out []string
+	for _, x := range a.audience {
+		if strings.Contains(x, "{segment}") {
+			if seg == "" {
+				continue
+			}
+			x = strings.ReplaceAll(x, "{segment}", seg)
+		}
+		out = append(out, x)
+	}
+	return out
+}
+
+func pathUnder(path, prefix string) bool {
+	p := strings.TrimSuffix(prefix, "/")
+	return path == p || strings.HasPrefix(path, p+"/") || p == ""
+}
+
+func (c *jwtConfig) planOf(cl *claims, granted []string) string {
+	p := c.Plan
+	if p == nil {
+		return ""
+	}
+	v, _ := cl.all[p.Claim].(string)
+	if v != "" && (p.Scope == "" || slices.Contains(granted, p.Scope)) && (len(p.Values) == 0 || slices.Contains(p.Values, v)) {
+		return v
+	}
+	return p.Otherwise
 }
 
 func verify(token string, ks *keySet) (*claims, bool) {
@@ -177,7 +223,7 @@ func verify(token string, ks *keySet) (*claims, bool) {
 		return nil, false
 	}
 	var cl claims
-	if !decode(parts[1], &cl) {
+	if !decode(parts[1], &cl) || !decode(parts[1], &cl.all) {
 		return nil, false
 	}
 	return &cl, true
@@ -188,11 +234,19 @@ func decode(part string, v any) bool {
 	return err == nil && json.Unmarshal(raw, v) == nil
 }
 
-func audience(raw json.RawMessage, want string) bool {
+func audience(raw json.RawMessage, want []string) bool {
 	var one string
 	if json.Unmarshal(raw, &one) == nil {
-		return one == want
+		return slices.Contains(want, one)
 	}
 	var many []string
-	return json.Unmarshal(raw, &many) == nil && slices.Contains(many, want)
+	if json.Unmarshal(raw, &many) != nil {
+		return false
+	}
+	for _, a := range many {
+		if slices.Contains(want, a) {
+			return true
+		}
+	}
+	return false
 }

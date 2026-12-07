@@ -117,26 +117,31 @@ func init() {
 		}
 		policy := strings.Join(policies, ", ")
 		var planMu sync.Mutex
-		plans := map[string]*counter{} // plan limits, by plan and settings
-		planCounter := func(p *line.PlanLimits) *counter {
+		plans := map[string][]*counter{} // plan limits, by plan and settings
+		planCounters := func(p *line.PlanLimits) []*counter {
 			planMu.Lock()
 			defer planMu.Unlock()
-			for id, pc := range plans { // settings replaced by a refresh, once their windows are over
+			for id, pcs := range plans { // settings replaced by a refresh, once their windows are over
 				if id != p.ID {
-					pc.mu.Lock()
-					open := pc.sweep(time.Now())
-					pc.mu.Unlock()
+					open := 0
+					for _, pc := range pcs {
+						pc.mu.Lock()
+						open += pc.sweep(time.Now())
+						pc.mu.Unlock()
+					}
 					if open == 0 {
 						delete(plans, id)
 					}
 				}
 			}
-			c := plans[p.ID]
-			if c == nil {
-				c = &counter{Limit: *p.Rate, windows: map[string]*window{}}
-				plans[p.ID] = c
+			cs := plans[p.ID]
+			if cs == nil {
+				for _, l := range p.Rates {
+					cs = append(cs, &counter{Limit: *l, windows: map[string]*window{}})
+				}
+				plans[p.ID] = cs
 			}
-			return c
+			return cs
 		}
 		return func(next http.Handler) http.Handler {
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -145,10 +150,13 @@ func init() {
 				var over *counter
 				retry := 0
 				all, pol := counters, policy
-				if p := line.PlanLimitsOf(r); p != nil && p.Rate != nil {
-					pc := planCounter(p)
-					all = append(counters[:len(counters):len(counters)], pc)
-					pol = strings.TrimPrefix(policy+fmt.Sprintf(`, "plan";q=%d;w=%d`, pc.Limit.Limit, int(pc.Window.Seconds())), ", ")
+				if p := line.PlanLimitsOf(r); p != nil && len(p.Rates) > 0 {
+					all = counters[:len(counters):len(counters)]
+					for _, pc := range planCounters(p) {
+						all = append(all, pc)
+						pol += fmt.Sprintf(`, "%s";q=%d;w=%d`, pc.Name, pc.Limit.Limit, int(pc.Window.Seconds()))
+					}
+					pol = strings.TrimPrefix(pol, ", ")
 				}
 				if len(all) == 0 {
 					next.ServeHTTP(w, r)

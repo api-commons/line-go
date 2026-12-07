@@ -3,10 +3,16 @@
 package auth
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
+	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -24,14 +30,54 @@ type apiKeyConfig struct {
 }
 
 type jwtConfig struct {
-	Issuer   string   `yaml:"issuer"`
-	Audience string   `yaml:"audience"`
-	Scopes   []string `yaml:"scopes"`
+	Issuer    string    `yaml:"issuer"`
+	Audience  yaml.Node `yaml:"audience"`
+	Audiences []struct {
+		Prefix   string    `yaml:"prefix"`
+		Audience yaml.Node `yaml:"audience"`
+		audience []string
+	} `yaml:"audiences"`
+	Scopes []string `yaml:"scopes"`
+	Plan   *struct {
+		Claim     string   `yaml:"claim"`
+		Scope     string   `yaml:"scope"`
+		Values    []string `yaml:"values"`
+		Otherwise string   `yaml:"otherwise"`
+	} `yaml:"plan"`
+	audience []string
+}
+
+type anonymousConfig struct {
+	Consumer string `yaml:"consumer"`
+	Plan     string `yaml:"plan"`
+	Origins  []struct {
+		Origin string `yaml:"origin"`
+		Plan   string `yaml:"plan"`
+	} `yaml:"origins"`
 }
 
 type config struct {
-	APIKey *apiKeyConfig `yaml:"apiKey"`
-	JWT    *jwtConfig    `yaml:"jwt"`
+	APIKey    *apiKeyConfig    `yaml:"apiKey"`
+	JWT       *jwtConfig       `yaml:"jwt"`
+	Anonymous *anonymousConfig `yaml:"anonymous"`
+	Identity  *struct {
+		Secret string `yaml:"secret"`
+	} `yaml:"identity"`
+}
+
+// strs reads a string or a list of strings.
+func strs(n yaml.Node, where string) ([]string, error) {
+	switch n.Kind {
+	case 0:
+		return nil, nil
+	case yaml.ScalarNode:
+		return []string{n.Value}, nil
+	}
+	var l []string
+	if err := n.Decode(&l); err != nil || len(l) == 0 {
+		return nil, fmt.Errorf("%s: a string or a list of strings", where)
+	}
+	return l, nil
 }
 
 type keyEntry struct {
@@ -42,12 +88,14 @@ type keyEntry struct {
 }
 
 // planDoc is a plan's limits as a keys document sets them.
+type rate struct {
+	Limit  int    `yaml:"limit"`
+	Window string `yaml:"window"`
+}
+
 type planDoc struct {
-	RateLimit *struct {
-		Limit  int    `yaml:"limit"`
-		Window string `yaml:"window"`
-	} `yaml:"rateLimit"`
-	Budget *struct {
+	RateLimit yaml.Node `yaml:"rateLimit"`
+	Budget    *struct {
 		Limit  float64 `yaml:"limit"`
 		Window string  `yaml:"window"`
 	} `yaml:"budget"`
@@ -72,25 +120,56 @@ func init() {
 		if err := line.DecodeStrict(node, &c); err != nil {
 			return nil, err
 		}
-		if c.APIKey == nil && c.JWT == nil {
-			return nil, fmt.Errorf("at least one of apiKey or jwt is required")
+		if c.APIKey == nil && c.JWT == nil && c.Anonymous == nil {
+			return nil, fmt.Errorf("at least one of apiKey, jwt or anonymous is required")
 		}
 		var methods []func(*http.Request) verdict
+		plans := func(string) *line.PlanLimits { return nil }
 		challenge := ""
 		if c.APIKey != nil {
-			m, err := apiKeyMethod(s, c.APIKey)
+			m, p, err := apiKeyMethod(s, c.APIKey)
 			if err != nil {
 				return nil, fmt.Errorf("apiKey: %w", err)
 			}
-			methods = append(methods, m)
+			methods, plans = append(methods, m), p
 			challenge = fmt.Sprintf(`ApiKey in="%s", name="%s"`, c.APIKey.In, c.APIKey.Name)
 		}
 		if c.JWT != nil {
 			if c.JWT.Issuer == "" {
 				return nil, fmt.Errorf("jwt.issuer: required")
 			}
-			methods = append(methods, jwtMethod(c.JWT))
+			var err error
+			if c.JWT.audience, err = strs(c.JWT.Audience, "jwt.audience"); err != nil {
+				return nil, err
+			}
+			for i := range c.JWT.Audiences {
+				a := &c.JWT.Audiences[i]
+				if !strings.HasPrefix(a.Prefix, "/") {
+					return nil, fmt.Errorf("jwt.audiences[%d].prefix: a path starting with /", i)
+				}
+				if a.audience, err = strs(a.Audience, fmt.Sprintf("jwt.audiences[%d].audience", i)); err != nil || len(a.audience) == 0 {
+					return nil, fmt.Errorf("jwt.audiences[%d].audience: a string or a list of strings", i)
+				}
+			}
+			if c.JWT.Plan != nil && c.JWT.Plan.Claim == "" {
+				return nil, fmt.Errorf("jwt.plan.claim: required")
+			}
+			methods = append(methods, jwtMethod(c.JWT, plans))
 			challenge = `Bearer realm="line"`
+		}
+		if a := c.Anonymous; a != nil {
+			m, err := anonymousMethod(a, c, plans)
+			if err != nil {
+				return nil, fmt.Errorf("anonymous: %w", err)
+			}
+			methods = append(methods, m)
+		}
+		var secret []byte
+		if c.Identity != nil {
+			var err error
+			if secret, err = readSecret(c.Identity.Secret); err != nil {
+				return nil, fmt.Errorf("identity.secret: %w", err)
+			}
 		}
 		return func(next http.Handler) http.Handler {
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -105,6 +184,9 @@ func init() {
 						if v.limits != nil {
 							r = line.WithPlanLimits(r, v.limits)
 						}
+						if secret != nil {
+							sign(r, secret, v.consumer, v.plan)
+						}
 						next.ServeHTTP(w, r)
 						return
 					}
@@ -115,11 +197,106 @@ func init() {
 					line.Problem(w, http.StatusForbidden, "Forbidden", "the token lacks a required scope")
 					return
 				}
-				w.Header().Set("WWW-Authenticate", challenge)
+				if challenge != "" {
+					w.Header().Set("WWW-Authenticate", challenge)
+				}
 				line.Problem(w, http.StatusUnauthorized, "Unauthorized", "a valid credential is required")
 			})
 		}, nil
 	})
+}
+
+// sign tells the upstream who crossed the line (MODULES.md#auth, identity).
+func sign(r *http.Request, secret []byte, consumer, plan string) {
+	h := r.Header
+	h.Del("Line-Consumer")
+	h.Del("Line-Plan")
+	t := strconv.FormatInt(time.Now().Unix(), 10)
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(t + "." + consumer + "." + plan))
+	h.Set("Line-Consumer", consumer)
+	if plan != "" {
+		h.Set("Line-Plan", plan)
+	}
+	h.Set("Line-Identity", "t="+t+",v1="+hex.EncodeToString(mac.Sum(nil)))
+}
+
+func readSecret(src string) ([]byte, error) {
+	var v string
+	switch {
+	case strings.HasPrefix(src, "env:"):
+		v = os.Getenv(strings.TrimPrefix(src, "env:"))
+	case strings.HasPrefix(src, "file:"):
+		raw, err := line.ReadSource(src)
+		if err != nil {
+			return nil, err
+		}
+		v = strings.TrimSpace(string(raw))
+	default:
+		return nil, fmt.Errorf("env:NAME or a file: URL")
+	}
+	if v == "" {
+		return nil, fmt.Errorf("%s is missing or empty", src)
+	}
+	return []byte(v), nil
+}
+
+// anonymousMethod lets a request that presents no credential through as one
+// consumer, on the plan its origin picks.
+func anonymousMethod(a *anonymousConfig, c config, plans func(string) *line.PlanLimits) (func(*http.Request) verdict, error) {
+	if a.Plan == "" {
+		return nil, fmt.Errorf("plan: required")
+	}
+	consumer := a.Consumer
+	if consumer == "" {
+		consumer = "anonymous"
+	}
+	type match struct {
+		scheme, host string
+		sub          bool
+		plan         string
+	}
+	var ms []match
+	for i, o := range a.Origins {
+		u, err := url.Parse(o.Origin)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || (u.Path != "" && u.Path != "/") || o.Plan == "" {
+			return nil, fmt.Errorf("origins[%d]: {origin: an http(s) origin, plan}", i)
+		}
+		host, sub := strings.CutPrefix(strings.ToLower(u.Host), "*.")
+		ms = append(ms, match{u.Scheme, host, sub, o.Plan})
+	}
+	presented := func(r *http.Request) bool {
+		if r.Header.Get("Authorization") != "" {
+			return true
+		}
+		if k := c.APIKey; k != nil {
+			if k.In == "query" {
+				return r.URL.Query().Has(k.Name)
+			}
+			return r.Header.Get(k.Name) != ""
+		}
+		return false
+	}
+	return func(r *http.Request) verdict {
+		if presented(r) {
+			return verdict{}
+		}
+		plan := a.Plan
+		origin := r.Header.Get("Origin")
+		if origin == "" {
+			origin = r.Header.Get("Referer")
+		}
+		if u, err := url.Parse(origin); err == nil && u.Host != "" {
+			host := strings.ToLower(u.Host)
+			for _, m := range ms {
+				if u.Scheme == m.scheme && ((!m.sub && host == m.host) || (m.sub && strings.HasSuffix(host, "."+m.host))) {
+					plan = m.plan
+					break
+				}
+			}
+		}
+		return verdict{consumer: consumer, plan: plan, limits: plans(plan)}
+	}, nil
 }
 
 // loadKeys reads and checks a keys document; one at an http(s) URL with a
@@ -147,14 +324,40 @@ func loadKeys(c *apiKeyConfig, metered bool) (*keyList, error) {
 		if err := line.DecodeStrict(node, &p); err != nil {
 			return nil, fmt.Errorf("keys: plans.%s: %w", name, err)
 		}
-		pl := &line.PlanLimits{Plan: name, ID: fmt.Sprintf("%s|%+v|%+v", name, p.RateLimit, p.Budget)}
-		if p.RateLimit != nil {
-			w, err := line.Duration(p.RateLimit.Window)
-			if err != nil || w == 0 || p.RateLimit.Limit < 1 {
+		pl := &line.PlanLimits{Plan: name}
+		var rates []rate
+		switch p.RateLimit.Kind {
+		case 0:
+		case yaml.SequenceNode:
+			for _, item := range p.RateLimit.Content {
+				var one rate
+				if err := line.DecodeStrict(*item, &one); err != nil {
+					return nil, fmt.Errorf("keys: plans.%s.rateLimit: %w", name, err)
+				}
+				rates = append(rates, one)
+			}
+			if len(rates) == 0 {
+				return nil, fmt.Errorf("keys: plans.%s.rateLimit: {limit, window} or a list of them", name)
+			}
+		default:
+			var one rate
+			if err := line.DecodeStrict(p.RateLimit, &one); err != nil {
+				return nil, fmt.Errorf("keys: plans.%s.rateLimit: %w", name, err)
+			}
+			rates = []rate{one}
+		}
+		for _, rl := range rates {
+			w, err := line.Duration(rl.Window)
+			if err != nil || w == 0 || rl.Limit < 1 {
 				return nil, fmt.Errorf("keys: plans.%s.rateLimit: a limit of at least 1 and a window like 60s", name)
 			}
-			pl.Rate = &line.Limit{Name: "plan", Limit: p.RateLimit.Limit, Window: w, Key: "consumer"}
+			n := "plan"
+			if len(rates) > 1 {
+				n = "plan-" + rl.Window
+			}
+			pl.Rates = append(pl.Rates, &line.Limit{Name: n, Limit: rl.Limit, Window: w, Key: "consumer"})
 		}
+		pl.ID = fmt.Sprintf("%s|%+v|%+v", name, rates, p.Budget)
 		if p.Budget != nil {
 			w, err := line.Duration(p.Budget.Window)
 			if err != nil || w == 0 || p.Budget.Limit <= 0 {
@@ -165,7 +368,7 @@ func loadKeys(c *apiKeyConfig, metered bool) (*keyList, error) {
 			}
 			pl.Budget = &line.Budget{Name: "plan " + pl.ID, Limit: p.Budget.Limit, Window: w, Key: "consumer"}
 		}
-		if pl.Rate != nil || pl.Budget != nil {
+		if len(pl.Rates) > 0 || pl.Budget != nil {
 			list.plans[name] = pl
 		}
 	}
@@ -177,23 +380,23 @@ func loadKeys(c *apiKeyConfig, metered bool) (*keyList, error) {
 	return list, nil
 }
 
-func apiKeyMethod(s *line.Setup, c *apiKeyConfig) (func(*http.Request) verdict, error) {
+func apiKeyMethod(s *line.Setup, c *apiKeyConfig) (func(*http.Request) verdict, func(string) *line.PlanLimits, error) {
 	if (c.In != "header" && c.In != "query") || c.Name == "" || c.Keys == "" {
-		return nil, fmt.Errorf("needs in (header or query), name and keys")
+		return nil, nil, fmt.Errorf("needs in (header or query), name and keys")
 	}
 	remote := strings.HasPrefix(c.Keys, "http://") || strings.HasPrefix(c.Keys, "https://")
 	every := 60 * time.Second
 	if c.Refresh != "" {
 		d, err := time.ParseDuration(c.Refresh)
 		if err != nil || d <= 0 {
-			return nil, fmt.Errorf("refresh: a duration like 60s")
+			return nil, nil, fmt.Errorf("refresh: a duration like 60s")
 		}
 		every = d
 	}
 	_, metered := s.Config.Modules["meter"]
 	first, err := loadKeys(c, metered)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var list atomic.Pointer[keyList]
 	list.Store(first)
@@ -232,5 +435,5 @@ func apiKeyMethod(s *line.Setup, c *apiKeyConfig) (func(*http.Request) verdict, 
 			}
 		}
 		return verdict{}
-	}, nil
+	}, func(plan string) *line.PlanLimits { return list.Load().plans[plan] }, nil
 }

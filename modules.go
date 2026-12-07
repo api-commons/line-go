@@ -231,9 +231,9 @@ func Plan(r *http.Request) string {
 // limits): a rate limit and a spend budget, each counted per consumer.
 type PlanLimits struct {
 	Plan   string
-	Rate   *Limit  // Name "plan", Key "consumer"
-	Budget *Budget // Key "consumer"
-	ID     string  // the plan and its settings: changed settings count afresh
+	Rates  []*Limit // Name "plan" (or "plan-<window>" when several), Key "consumer"
+	Budget *Budget  // Key "consumer"
+	ID     string   // the plan and its settings: changed settings count afresh
 }
 
 // WithPlanLimits records the limits of the plan auth found for a request.
