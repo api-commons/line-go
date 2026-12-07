@@ -422,6 +422,24 @@ func buildChain(c *Config, chain []chainLink, done chan struct{}) (http.Handler,
 // Start builds a line's handler. With a boundary it fetches and verifies the
 // chain, refusing to start on any failure, and keeps it fresh while the line runs.
 func Start(c *Config) (http.Handler, *Options, error) {
+	h, opts, err := start(c)
+	if err != nil || c.Health == "" {
+		return h, opts, err
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == c.Health && (r.Method == http.MethodGet || r.Method == http.MethodHead) && !r.URL.IsAbs() {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			if r.Method == http.MethodGet {
+				w.Write([]byte(`{"status":"ok"}`))
+			}
+			return
+		}
+		h.ServeHTTP(w, r)
+	}), opts, nil
+}
+
+func start(c *Config) (http.Handler, *Options, error) {
 	if c.Boundary == nil {
 		return Build(c)
 	}

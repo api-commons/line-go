@@ -25,6 +25,7 @@ type Config struct {
 	Mode     string               `yaml:"mode"`
 	Listen   string               `yaml:"listen"`
 	Upstream string               `yaml:"upstream"`
+	Health   string               `yaml:"health"`
 	Boundary *BoundaryRef         `yaml:"boundary"`
 	Modules  map[string]yaml.Node `yaml:"modules"`
 }
@@ -65,6 +66,9 @@ func (c *Config) Validate() error {
 	}
 	switch c.Mode {
 	case "reverse":
+		if c.Health != "" && !strings.HasPrefix(c.Health, "/") {
+			add("health", "a path starting with /")
+		}
 		if c.Upstream == "" {
 			add("upstream", "required in reverse mode")
 		} else if u, err := url.Parse(c.Upstream); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
