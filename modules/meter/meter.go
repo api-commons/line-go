@@ -375,6 +375,10 @@ func init() {
 						return
 					}
 				}
+				mcpOp := ""
+				if line.Operation(r) == "" {
+					mcpOp, r = mcpTool(r)
+				}
 				in := &countingReader{r: r.Body}
 				if r.Body != nil && r.Body != http.NoBody {
 					r.Body = in
@@ -389,6 +393,9 @@ func init() {
 					if host == "" {
 						host = r.Host
 					}
+				}
+				if op == "" && mcpOp != "" {
+					op = mcpOp
 				}
 				if op == "" {
 					if direction == "consumed" {
@@ -586,4 +593,37 @@ func (r *recorder) tokens() (int64, int64, string) {
 	}
 	u := doc.Usage
 	return u.Prompt + u.Input, u.Completion + u.Output, doc.Model
+}
+
+// mcpTool names an MCP tool call "tools/call <name>" (MODULES.md meter): a POST
+// with a JSON body that is one JSON-RPC 2.0 message calling tools/call. It reads
+// at most 1 MiB and puts it back, so the upstream receives the body unchanged.
+func mcpTool(r *http.Request) (string, *http.Request) {
+	if r.Method != http.MethodPost || r.Body == nil || r.Body == http.NoBody {
+		return "", r
+	}
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	if !strings.Contains(ct, "json") {
+		return "", r
+	}
+	const max = 1 << 20
+	head, err := io.ReadAll(io.LimitReader(r.Body, max+1))
+	r.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(head), r.Body), r.Body}
+	if err != nil || len(head) > max {
+		return "", r
+	}
+	var msg struct {
+		JSONRPC string `json:"jsonrpc"`
+		Method  string `json:"method"`
+		Params  struct {
+			Name *string `json:"name"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(head, &msg) != nil || msg.JSONRPC != "2.0" || msg.Method != "tools/call" || msg.Params.Name == nil || *msg.Params.Name == "" {
+		return "", r
+	}
+	return "tools/call " + *msg.Params.Name, r
 }
