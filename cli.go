@@ -62,6 +62,10 @@ func fixFor(path, msg string) string {
 	case strings.HasPrefix(path, "modules."):
 		m := strings.TrimPrefix(path, "modules.")
 		return "correct modules." + m + " as https://github.com/api-commons/line-spec/blob/main/MODULES.md#" + strings.ToLower(m) + " describes it"
+	case path == "hub.token":
+		return "set the environment variable or file hub.token names to the line token the hub issued (HUB.md)"
+	case strings.HasPrefix(path, "hub"):
+		return "correct hub as https://github.com/api-commons/line-spec/blob/main/HUB.md describes it"
 	case strings.HasPrefix(path, "boundary"):
 		return "check the boundary URL can be fetched, is signed with the pinned key if one is set, and that this line declares every module the boundary requires (BOUNDARIES.md)"
 	case path != "":

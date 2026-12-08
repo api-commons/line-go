@@ -114,13 +114,13 @@ func (h *HubRef) start() error {
 		}
 		raw, err := os.ReadFile(p)
 		if err != nil {
-			return fmt.Errorf("hub.token: %w", err)
+			return Issues{{Path: "hub.token", Message: err.Error()}}
 		}
 		tok = string(raw)
 	}
 	tok = strings.TrimSpace(tok)
 	if tok == "" {
-		return fmt.Errorf("hub.token: %s is empty", h.Token)
+		return Issues{{Path: "hub.token", Message: h.Token + " is empty"}}
 	}
 	hubAuth.Lock()
 	hubAuth.base, hubAuth.token = h.base(), tok
