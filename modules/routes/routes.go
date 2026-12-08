@@ -21,9 +21,10 @@ type rule struct {
 }
 
 type config struct {
-	OpenAPI string `yaml:"openapi"`
-	Overlay string `yaml:"overlay"`
-	Rules   []rule `yaml:"rules"`
+	OpenAPI   string `yaml:"openapi"`
+	Overlay   string `yaml:"overlay"`
+	Unmatched string `yaml:"unmatched"`
+	Rules     []rule `yaml:"rules"`
 }
 
 type operation struct {
@@ -38,6 +39,9 @@ func init() {
 		var c config
 		if err := line.DecodeStrict(node, &c); err != nil {
 			return nil, err
+		}
+		if c.Unmatched != "" && c.Unmatched != "reject" && c.Unmatched != "pass" {
+			return nil, fmt.Errorf("unmatched: reject or pass, not %q", c.Unmatched)
 		}
 		if c.Overlay != "" {
 			return nil, fmt.Errorf("overlay: not provided by this build")
@@ -89,6 +93,10 @@ func init() {
 						}
 					}
 				}
+				if c.Unmatched == "pass" {
+					next.ServeHTTP(w, r)
+					return
+				}
 				if found {
 					line.Problem(w, http.StatusMethodNotAllowed, "Method Not Allowed", r.Method+" is not an operation on "+r.URL.Path)
 					return
@@ -105,6 +113,12 @@ func loadOpenAPI(uri string) ([]operation, error) {
 		return nil, err
 	}
 	var doc struct {
+		Servers []struct {
+			URL       string `yaml:"url"`
+			Variables map[string]struct {
+				Default string `yaml:"default"`
+			} `yaml:"variables"`
+		} `yaml:"servers"`
 		Paths map[string]map[string]any `yaml:"paths"`
 	}
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
@@ -113,9 +127,29 @@ func loadOpenAPI(uri string) ([]operation, error) {
 	if len(doc.Paths) == 0 {
 		return nil, fmt.Errorf("no paths")
 	}
+	// Paths are relative to the server: the first server's path prefixes them all.
+	base := ""
+	if len(doc.Servers) > 0 {
+		u := doc.Servers[0].URL
+		for name, v := range doc.Servers[0].Variables {
+			u = strings.ReplaceAll(u, "{"+name+"}", v.Default)
+		}
+		if i := strings.Index(u, "://"); i >= 0 {
+			u = u[i+3:]
+			if j := strings.Index(u, "/"); j >= 0 {
+				u = u[j:]
+			} else {
+				u = ""
+			}
+		}
+		if i := strings.IndexAny(u, "?#"); i >= 0 {
+			u = u[:i]
+		}
+		base = strings.TrimSuffix(u, "/")
+	}
 	var ops []operation
 	for path, item := range doc.Paths {
-		op := operation{segments: split(path), methods: map[string]string{}}
+		op := operation{segments: split(base + "/" + strings.TrimPrefix(path, "/")), methods: map[string]string{}}
 		for m, v := range item {
 			if httpMethods[strings.ToLower(m)] {
 				id := ""
