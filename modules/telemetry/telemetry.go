@@ -200,7 +200,13 @@ func (e *exporter) post(path string, body any) {
 		return
 	}
 	for _, base := range e.bases {
-		resp, err := e.client.Post(base+path, "application/json", bytes.NewReader(raw))
+		req, err := http.NewRequest(http.MethodPost, base+path, bytes.NewReader(raw))
+		if err != nil {
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		line.AuthorizeHub(req)
+		resp, err := e.client.Do(req)
 		if err == nil {
 			resp.Body.Close()
 		}

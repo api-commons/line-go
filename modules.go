@@ -168,7 +168,12 @@ func ReadSource(uri string) ([]byte, error) {
 		return os.ReadFile(u.Path)
 	case "http", "https":
 		client := &http.Client{Timeout: 10 * time.Second}
-		resp, err := client.Get(uri)
+		req, err := http.NewRequest(http.MethodGet, uri, nil)
+		if err != nil {
+			return nil, err
+		}
+		AuthorizeHub(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			return nil, err
 		}

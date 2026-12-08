@@ -27,6 +27,7 @@ type Config struct {
 	Upstream string               `yaml:"upstream"`
 	Health   string               `yaml:"health"`
 	Boundary *BoundaryRef         `yaml:"boundary"`
+	Hub      *HubRef              `yaml:"hub"`
 	Modules  map[string]yaml.Node `yaml:"modules"`
 }
 
@@ -50,6 +51,16 @@ func Load(path string) (*Config, error) {
 			return nil, Issues{{Path: m[1], Message: m[1] + " is not a Line setting"}}
 		}
 		return nil, Issues{{Path: "", Message: err.Error()}}
+	}
+	if c.Hub != nil {
+		var errs Issues
+		c.Hub.validate(func(p, m string) { errs = append(errs, Issue{Path: p, Message: m}) })
+		if len(errs) > 0 {
+			return &c, errs
+		}
+		if err := c.expandHub(); err != nil {
+			return &c, Issues{{Path: "hub", Message: err.Error()}}
+		}
 	}
 	if err := c.Validate(); err != nil {
 		return &c, err
