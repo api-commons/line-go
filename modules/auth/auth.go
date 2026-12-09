@@ -30,12 +30,16 @@ type apiKeyConfig struct {
 }
 
 type jwtConfig struct {
-	Issuer    string    `yaml:"issuer"`
-	Audience  yaml.Node `yaml:"audience"`
-	Audiences []struct {
-		Prefix   string    `yaml:"prefix"`
-		Audience yaml.Node `yaml:"audience"`
-		audience []string
+	Issuer   string    `yaml:"issuer"`
+	Audience yaml.Node `yaml:"audience"`
+	// ResourceMetadata is the RFC 9728 protected-resource metadata URL a 401 or
+	// insufficient_scope 403 points clients to, so they can find the authorization server.
+	ResourceMetadata string `yaml:"resourceMetadata"`
+	Audiences        []struct {
+		Prefix           string    `yaml:"prefix"`
+		Audience         yaml.Node `yaml:"audience"`
+		ResourceMetadata string    `yaml:"resourceMetadata"`
+		audience         []string
 	} `yaml:"audiences"`
 	Scopes []string `yaml:"scopes"`
 	Plan   *struct {
@@ -193,11 +197,18 @@ func init() {
 					scopeShort = scopeShort || v.insufficientScope
 				}
 				if scopeShort {
-					w.Header().Set("WWW-Authenticate", `Bearer error="insufficient_scope", scope="`+strings.Join(c.JWT.Scopes, " ")+`"`)
+					w.Header().Set("WWW-Authenticate", `Bearer error="insufficient_scope", scope="`+strings.Join(c.JWT.Scopes, " ")+`"`+c.JWT.metadataParam(r.URL.Path))
 					line.Problem(w, http.StatusForbidden, "Forbidden", "the token lacks a required scope")
 					return
 				}
-				if challenge != "" {
+				if c.JWT != nil {
+					// RFC 6750 3.1: error="invalid_token" only when a credential was sent.
+					ch := challenge
+					if presented(r, c.APIKey) {
+						ch += `, error="invalid_token"`
+					}
+					w.Header().Set("WWW-Authenticate", ch+c.JWT.metadataParam(r.URL.Path))
+				} else if challenge != "" {
 					w.Header().Set("WWW-Authenticate", challenge)
 				}
 				line.Problem(w, http.StatusUnauthorized, "Unauthorized", "a valid credential is required")
@@ -441,4 +452,18 @@ func apiKeyMethod(s *line.Setup, c *apiKeyConfig) (func(*http.Request) verdict, 
 		}
 		return verdict{}
 	}, func(plan string) *line.PlanLimits { return list.Load().plans[plan] }, nil
+}
+
+// presented reports whether the request carried a credential this line reads.
+func presented(r *http.Request, k *apiKeyConfig) bool {
+	if r.Header.Get("Authorization") != "" {
+		return true
+	}
+	if k == nil {
+		return false
+	}
+	if k.In == "query" {
+		return r.URL.Query().Get(k.Name) != ""
+	}
+	return r.Header.Get(k.Name) != ""
 }

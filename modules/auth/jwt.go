@@ -252,3 +252,33 @@ func audience(raw json.RawMessage, want []string) bool {
 	}
 	return false
 }
+
+// metadataParam is the `, resource_metadata="..."` challenge parameter for this path
+// (RFC 9728 5.1), or "" when none is configured. The longest matching audiences
+// prefix's resourceMetadata wins; {segment} is filled as for audiences, and a
+// {segment} that would be empty falls back to the line-wide value.
+func (c *jwtConfig) metadataParam(path string) string {
+	u := c.ResourceMetadata
+	best := -1
+	for i, a := range c.Audiences {
+		if pathUnder(path, a.Prefix) && (best < 0 || len(a.Prefix) > len(c.Audiences[best].Prefix)) {
+			best = i
+		}
+	}
+	if best >= 0 && c.Audiences[best].ResourceMetadata != "" {
+		a := c.Audiences[best]
+		x := a.ResourceMetadata
+		if strings.Contains(x, "{segment}") {
+			seg, _, _ := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(path, strings.TrimSuffix(a.Prefix, "/")), "/"), "/")
+			if seg != "" {
+				u = strings.ReplaceAll(x, "{segment}", seg)
+			}
+		} else {
+			u = x
+		}
+	}
+	if u == "" {
+		return ""
+	}
+	return `, resource_metadata="` + u + `"`
+}
