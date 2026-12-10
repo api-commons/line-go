@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -141,22 +142,31 @@ func planFor(plans []plan, fixed bool, model string) *plan {
 
 // Counts are the totals for one operation and consumer, or for the line.
 type Counts struct {
-	Operation    string  `json:"operation,omitempty"`
-	Consumer     string  `json:"consumer,omitempty"`
-	Model        string  `json:"model,omitempty"`
-	Plan         string  `json:"plan,omitempty"`
-	Calls        int64   `json:"calls"`
-	Errors       int64   `json:"errors"`
-	BytesIn      int64   `json:"bytesIn"`
-	BytesOut     int64   `json:"bytesOut"`
-	InputTokens  int64   `json:"inputTokens"`
-	OutputTokens int64   `json:"outputTokens"`
-	Cost         float64 `json:"cost"`
+	Operation string `json:"operation,omitempty"`
+	Consumer  string `json:"consumer,omitempty"`
+	Model     string `json:"model,omitempty"`
+	Plan      string `json:"plan,omitempty"`
+	Calls     int64  `json:"calls"`
+	Errors    int64  `json:"errors"`
+	// ErrorsBy is Errors by response status code, so a refusal (401, 403, 429)
+	// can be told from a failure (5xx) and from a missing page (404).
+	ErrorsBy     map[int]int64 `json:"errorsByStatus,omitempty"`
+	BytesIn      int64         `json:"bytesIn"`
+	BytesOut     int64         `json:"bytesOut"`
+	InputTokens  int64         `json:"inputTokens"`
+	OutputTokens int64         `json:"outputTokens"`
+	Cost         float64       `json:"cost"`
 }
 
 func (c *Counts) add(o *Counts) {
 	c.Calls += o.Calls
 	c.Errors += o.Errors
+	for st, n := range o.ErrorsBy {
+		if c.ErrorsBy == nil {
+			c.ErrorsBy = map[int]int64{}
+		}
+		c.ErrorsBy[st] += n
+	}
 	c.BytesIn += o.BytesIn
 	c.BytesOut += o.BytesOut
 	c.InputTokens += o.InputTokens
@@ -308,7 +318,12 @@ func init() {
 			mu.Lock()
 			for _, u := range usage {
 				point("line.meter.calls", u, nil, u.Calls)
-				point("line.meter.errors", u, nil, u.Errors)
+				if len(u.ErrorsBy) == 0 {
+					point("line.meter.errors", u, nil, u.Errors)
+				}
+				for st, n := range u.ErrorsBy {
+					point("line.meter.errors", u, []kv{str("http.response.status_code", strconv.Itoa(st))}, n)
+				}
 				point("line.meter.bytes", u, []kv{str("line.meter.flow", "in")}, u.BytesIn)
 				point("line.meter.bytes", u, []kv{str("line.meter.flow", "out")}, u.BytesOut)
 				point("line.meter.tokens", u, []kv{str("line.meter.flow", "input")}, u.InputTokens)
@@ -414,6 +429,7 @@ func init() {
 				n.InputTokens, n.OutputTokens, model = rec.tokens()
 				if rec.status >= 400 {
 					n.Errors = 1
+					n.ErrorsBy = map[int]int64{rec.status: 1}
 				} else {
 					priced := false
 					for _, p := range c.Prices {
