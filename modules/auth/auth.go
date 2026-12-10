@@ -54,7 +54,10 @@ type jwtConfig struct {
 type anonymousConfig struct {
 	Consumer string `yaml:"consumer"`
 	Plan     string `yaml:"plan"`
-	Origins  []struct {
+	// PerClient counts the anonymous plan's limits per client address (see the
+	// line's trustedProxies), so one busy caller cannot spend everyone's allowance.
+	PerClient bool `yaml:"perClient"`
+	Origins   []struct {
 		Origin string `yaml:"origin"`
 		Plan   string `yaml:"plan"`
 	} `yaml:"origins"`
@@ -306,7 +309,13 @@ func anonymousMethod(a *anonymousConfig, c config, plans func(string) *line.Plan
 				}
 			}
 		}
-		return verdict{consumer: consumer, plan: plan, limits: plans(plan)}
+		limits := plans(plan)
+		if a.PerClient && limits != nil {
+			l := *limits
+			l.PerClient = true
+			limits = &l
+		}
+		return verdict{consumer: consumer, plan: plan, limits: limits}
 	}, nil
 }
 

@@ -56,6 +56,9 @@ func (c *counter) key(r *http.Request) string {
 	case "ip":
 		return "ip:" + line.ClientIP(r)
 	case "consumer":
+		if p := line.PlanLimitsOf(r); p != nil && p.PerClient {
+			return "ip:" + line.ClientIP(r)
+		}
 		if id := line.Consumer(r); id != "" {
 			return "consumer:" + id
 		}

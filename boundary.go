@@ -428,8 +428,18 @@ func Start(c *Config) (http.Handler, *Options, error) {
 		}
 	}
 	h, opts, err := start(c)
-	if err != nil || c.Health == "" {
+	if err != nil {
 		return h, opts, err
+	}
+	if n := c.TrustedProxies; n > 0 {
+		inner := h
+		h = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.RemoteAddr = forwardedClient(r, n)
+			inner.ServeHTTP(w, r)
+		})
+	}
+	if c.Health == "" {
+		return h, opts, nil
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == c.Health && (r.Method == http.MethodGet || r.Method == http.MethodHead) && !r.URL.IsAbs() {

@@ -26,6 +26,11 @@ type Config struct {
 	Listen   string               `yaml:"listen"`
 	Upstream string               `yaml:"upstream"`
 	Health   string               `yaml:"health"`
+	// TrustedProxies is how many proxies stand in front of the line (a CDN and a load
+	// balancer: 2). Each appends the address it was called from to X-Forwarded-For, so the
+	// client is the entry that many from the right; anything further left was sent by the
+	// client and is not believed. 0 (the default): the connection's own address.
+	TrustedProxies int `yaml:"trustedProxies"`
 	Boundary *BoundaryRef         `yaml:"boundary"`
 	Hub      *HubRef              `yaml:"hub"`
 	Modules  map[string]yaml.Node `yaml:"modules"`
@@ -99,6 +104,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Health != "" && !strings.HasPrefix(c.Health, "/") {
 		add("health", "a path starting with /")
+	}
+	if c.TrustedProxies < 0 || c.TrustedProxies > 10 {
+		add("trustedProxies", "0 to 10")
 	}
 	if c.Boundary != nil && c.Boundary.URL == "" {
 		add("boundary.url", "required")

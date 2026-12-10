@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -239,6 +240,9 @@ type PlanLimits struct {
 	Rates  []*Limit // Name "plan" (or "plan-<window>" when several), Key "consumer"
 	Budget *Budget  // Key "consumer"
 	ID     string   // the plan and its settings: changed settings count afresh
+	// PerClient counts the plan's limits per client address, not per consumer: for
+	// the one consumer every keyless caller shares (auth.anonymous.perClient).
+	PerClient bool
 }
 
 // WithPlanLimits records the limits of the plan auth found for a request.
@@ -258,7 +262,26 @@ func Consumer(r *http.Request) string {
 	return s
 }
 
-// ClientIP is the address the request came from.
+// forwardedClient is the client's address as n trusted proxies recorded it in
+// X-Forwarded-For (as host:0), or the connection's address when they did not.
+func forwardedClient(r *http.Request, n int) string {
+	var hops []string
+	for _, v := range r.Header.Values("X-Forwarded-For") {
+		for _, h := range strings.Split(v, ",") {
+			hops = append(hops, strings.TrimSpace(h))
+		}
+	}
+	if len(hops) < n {
+		return r.RemoteAddr
+	}
+	ip := net.ParseIP(strings.Trim(hops[len(hops)-n], "[]"))
+	if ip == nil {
+		return r.RemoteAddr
+	}
+	return net.JoinHostPort(ip.String(), "0")
+}
+
+// ClientIP is the address the request came from (see Config.TrustedProxies).
 func ClientIP(r *http.Request) string {
 	i := strings.LastIndex(r.RemoteAddr, ":")
 	if i < 0 {
